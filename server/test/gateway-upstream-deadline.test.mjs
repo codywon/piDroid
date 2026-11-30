@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, armUpstreamDeadline } = require('../gateway.js');
+const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, parseFileWriteMutation, armUpstreamDeadline } = require('../gateway.js');
 
 function fakeRes({ headersSent = false } = {}) {
   const res = {
@@ -130,4 +130,25 @@ test('the upload window covers a 100MB upload on a slow mobile uplink', () => {
     UPLOAD_TTFB_DEADLINE_MS / 1000 > hundredMbAt200KbPerSecond,
     `upload deadline ${UPLOAD_TTFB_DEADLINE_MS}ms must exceed ${Math.round(hundredMbAt200KbPerSecond)}s`
   );
+});
+
+// pi-web 0.20.0 新增文件树写操作与 upload-check：
+// - type=delete 在 Windows 上递归删大目录可能超过 5s，需要长窗口；
+// - type=upload-check / mkdir / move 都是快请求，不得被误放宽到 10 分钟上传窗口。
+test('file manage operations get precise deadlines and write-mutation detection', () => {
+  const del = { method: 'POST', url: '/api/files/D%3A/work/old-dir?type=delete' };
+  const mkdir = { method: 'POST', url: '/api/files/D%3A/work?type=mkdir' };
+  const move = { method: 'POST', url: '/api/files/D%3A/work/a.txt?type=move' };
+  const check = { method: 'POST', url: '/api/files/D%3A/work?type=upload-check' };
+
+  assert.equal(resolveUpstreamDeadlineMs(del), LONG_UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(mkdir), UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(move), UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(check), UPSTREAM_TTFB_DEADLINE_MS);
+
+  assert.deepEqual(parseFileWriteMutation(mkdir), { type: 'mkdir', targetPath: 'D:/work' });
+  assert.deepEqual(parseFileWriteMutation(del), { type: 'delete', targetPath: 'D:/work/old-dir' });
+  assert.deepEqual(parseFileWriteMutation(move), { type: 'move', targetPath: null });
+  assert.equal(parseFileWriteMutation(check), null);
+  assert.equal(parseFileWriteMutation({ method: 'GET', url: '/api/files/D%3A/work?type=list' }), null);
 });

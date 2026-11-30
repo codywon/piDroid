@@ -3,6 +3,18 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.61] - 2026-11-30
+### 📁 pi-web 0.20.0 对齐（上）文件树写操作
+- **文件管理器支持新建文件夹、重命名、移动与删除**：接入 `POST /api/files/<path>?type=mkdir|move|delete`。顶栏新增「新建文件夹」，长按目录/文件行新增「在此新建文件夹… / 重命名… / 移动到… / 删除…」（移动弹窗提供上级目录与当前子目录快捷选择，删除二次确认醒目标明永久删除不可恢复）。
+- **前置安全校验**：同步上游 `.git`（含大小写/尾点变体）拦截与禁止文件夹移入自身或其子目录校验，允许根与 worktree 保护仍由服务端权威把关。
+### ⌨️ pi-web 0.20.0 对齐（中）扩展斜杠命令参数补全
+- **输入 `/扩展命令 ` 自动展示参数候选**：接入 `POST /api/agent/{id}` 的 `get_argument_completions` RPC，仅针对 `extension` 来源命令在 100ms 防抖后请求参数建议，点选替换参数前缀并抑制重复弹出直至再次编辑。
+### 🧩 pi-web 0.20.0 对齐（下）模型批量删除与引用块修复
+- **自定义 Provider 支持批量删除模型**：设置 › 模型管理中自定义 Provider 工具栏新增「选择」模式，可「全选 / 清空 / 删除 (n) / 完成」，删除仅改动草稿，点底部「保存」后统一落盘 `models.json`。
+- **修复正文中裸 `<session-reference>` 吞并后文的问题**：对齐上游 `#1837`，要求引用块开标签必须携带至少一个属性，并支持嵌套引用块闭合匹配与 `&#39;` 属性解码。
+### 🔧 伴侣网关与单元测试
+- **伴侣网关 SDK 升级至 `1.7.0`**（对齐 `pi-web 0.20.0`），为 `type=delete` 放宽 120s TTFB 窗口并精确区分 `type=upload` / `type=upload-check`，在文件写操作成功后自动失效相关 `/api/file-index` 与 `/api/git/status` 缓存（网关测试 174/174 全绿）。
+- **新增纯 JVM 单元测试**：新增 `FileManageValidatorTest`、`SlashArgumentCompletionHelperTest`，并扩展 `SessionReferenceBlocksTest` 与 `ModelConfigUiFormattersTest`。
 ## [2.0.60] - 2026-11-28
 > 2.0.59 没有出包（CI 在 `compileDebugKotlin` 挂在 MainActivity 的一个状态声明上），本节就是原定的 0.19.0 对齐内容。
 ### 🔖 pi-web 0.19.0 对齐（上）会话引用块

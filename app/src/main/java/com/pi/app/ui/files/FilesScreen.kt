@@ -3,8 +3,10 @@ package com.pi.app.ui.files
 import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,17 +20,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -36,9 +41,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -109,6 +116,10 @@ internal fun FilesScreen(
     onResolveFileSource: (String) -> FilePlaybackSource?,
     onLoadDrives: (suspend () -> List<RemoteDirEntry>)? = null,
     onDirectoryChanged: ((String) -> Unit)? = null,
+    /** pi-web 0.20.0 文件树写操作：新建文件夹 / 移动或重命名 / 永久删除 */
+    onCreateFolder: (suspend (parentDir: String, name: String) -> Result<String>)? = null,
+    onMoveEntry: (suspend (sourcePath: String, destinationDir: String, newName: String) -> Result<String>)? = null,
+    onDeleteEntry: (suspend (targetPath: String) -> Result<Unit>)? = null,
     /**
      * 「浏览电脑文件」模式：起始目录只是**上次记住的位置**，不是边界，
      * 因此可以一直向上退到盘符根（如 `D:/`）才退出页面。
@@ -131,6 +142,17 @@ internal fun FilesScreen(
     var searchQuery by remember { mutableStateOf("") }
     var searchLoading by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf<List<SearchTreeNode>>(emptyList()) }
+    var searchRefreshSeq by remember { mutableIntStateOf(0) }
+
+    // 文件管理写操作弹窗状态（pi-web 0.20.0 mkdir / move / delete）
+    var createFolderParent by remember { mutableStateOf<String?>(null) }
+    var createFolderName by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<PendingFileManageTarget?>(null) }
+    var renameName by remember { mutableStateOf("") }
+    var moveTarget by remember { mutableStateOf<PendingFileManageTarget?>(null) }
+    var moveDestination by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<PendingFileManageTarget?>(null) }
+    var isFileManageBusy by remember { mutableStateOf(false) }
 
     var isDirectoryLoading by remember { mutableStateOf(true) }
     var directoryErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -234,7 +256,7 @@ internal fun FilesScreen(
     }
 
     // 搜索输入防抖
-    LaunchedEffect(searchQuery, searchOpen, currentPath) {
+    LaunchedEffect(searchQuery, searchOpen, currentPath, searchRefreshSeq) {
         if (!searchOpen || searchQuery.trim().isEmpty()) {
             searchResults = emptyList()
             searchLoading = false
@@ -393,6 +415,20 @@ internal fun FilesScreen(
                                 contentDescription = "搜索当前目录",
                                 tint = if (searchOpen) theme.primary else theme.textMuted
                             )
+                        }
+
+                        // 1.5 新建文件夹（pi-web 0.20.0 mkdir）
+                        if (onCreateFolder != null) {
+                            IconButton(onClick = {
+                                createFolderParent = currentPath
+                                createFolderName = ""
+                            }) {
+                                Icon(
+                                    imageVector = Icons.Default.CreateNewFolder,
+                                    contentDescription = "新建文件夹",
+                                    tint = theme.textMuted
+                                )
+                            }
                         }
 
                         // 2. 磁盘驱动器快速切换菜单
@@ -640,7 +676,30 @@ internal fun FilesScreen(
                                             onAtMention = {
                                                 val rel = FileListParsing.relativePath(fullPath, mentionBasePath)
                                                 onAtMention(rel, node.isDir)
-                                            }
+                                            },
+                                            onCreateSubfolder = if (node.isDir && onCreateFolder != null) {
+                                                {
+                                                    createFolderParent = fullPath
+                                                    createFolderName = ""
+                                                }
+                                            } else null,
+                                            onRename = if (onMoveEntry != null) {
+                                                {
+                                                    renameTarget = PendingFileManageTarget(fullPath, node.name, node.isDir)
+                                                    renameName = node.name
+                                                }
+                                            } else null,
+                                            onMove = if (onMoveEntry != null) {
+                                                {
+                                                    moveTarget = PendingFileManageTarget(fullPath, node.name, node.isDir)
+                                                    moveDestination = FileListParsing.parentPath(fullPath) ?: currentPath
+                                                }
+                                            } else null,
+                                            onDelete = if (onDeleteEntry != null) {
+                                                {
+                                                    deleteTarget = PendingFileManageTarget(fullPath, node.name, node.isDir)
+                                                }
+                                            } else null
                                         )
                                     }
                                     for (child in node.children) {
@@ -707,7 +766,30 @@ internal fun FilesScreen(
                                         onAtMention = {
                                             val rel = FileListParsing.relativePath(fullPath, mentionBasePath)
                                             onAtMention(rel, entry.isDir)
-                                        }
+                                        },
+                                        onCreateSubfolder = if (entry.isDir && onCreateFolder != null) {
+                                            {
+                                                createFolderParent = fullPath
+                                                createFolderName = ""
+                                            }
+                                        } else null,
+                                        onRename = if (onMoveEntry != null) {
+                                            {
+                                                renameTarget = PendingFileManageTarget(fullPath, entry.name, entry.isDir)
+                                                renameName = entry.name
+                                            }
+                                        } else null,
+                                        onMove = if (onMoveEntry != null) {
+                                            {
+                                                moveTarget = PendingFileManageTarget(fullPath, entry.name, entry.isDir)
+                                                moveDestination = currentPath
+                                            }
+                                        } else null,
+                                        onDelete = if (onDeleteEntry != null) {
+                                            {
+                                                deleteTarget = PendingFileManageTarget(fullPath, entry.name, entry.isDir)
+                                            }
+                                        } else null
                                     )
                                 }
                             }
@@ -775,8 +857,342 @@ internal fun FilesScreen(
                 }
             )
         }
+
+        // 新建文件夹弹窗
+        val activeCreateParent = createFolderParent
+        if (activeCreateParent != null && onCreateFolder != null) {
+            val createErr = if (createFolderName.isNotEmpty()) FileManageValidator.validateEntryName(createFolderName) else null
+            AlertDialog(
+                onDismissRequest = { if (!isFileManageBusy) createFolderParent = null },
+                containerColor = theme.surfaceContainer,
+                title = { Text("新建文件夹", color = theme.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = activeCreateParent,
+                            color = theme.textMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        OutlinedTextField(
+                            value = createFolderName,
+                            onValueChange = { createFolderName = it },
+                            singleLine = true,
+                            enabled = !isFileManageBusy,
+                            placeholder = { Text("文件夹名称", fontSize = 13.sp) },
+                            isError = createErr != null,
+                            supportingText = if (createErr != null) {
+                                { Text(createErr, color = MaterialTheme.colorScheme.error, fontSize = 11.sp) }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy && FileManageValidator.validateEntryName(createFolderName) == null,
+                        onClick = {
+                            val name = createFolderName.trim()
+                            isFileManageBusy = true
+                            coroutineScope.launch {
+                                val res = onCreateFolder(activeCreateParent, name)
+                                isFileManageBusy = false
+                                res.onSuccess {
+                                    createFolderParent = null
+                                    Toast.makeText(context, "已创建文件夹: $name", Toast.LENGTH_SHORT).show()
+                                    loadCurrentDirectory()
+                                    if (searchOpen) searchRefreshSeq += 1
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "创建失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isFileManageBusy) "创建中…" else "创建", color = theme.primary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy,
+                        onClick = { createFolderParent = null }
+                    ) {
+                        Text("取消", color = theme.textMuted)
+                    }
+                }
+            )
+        }
+
+        // 重命名弹窗
+        val activeRename = renameTarget
+        if (activeRename != null && onMoveEntry != null) {
+            val renameErr = if (renameName.isNotEmpty()) FileManageValidator.validateEntryName(renameName) else null
+            AlertDialog(
+                onDismissRequest = { if (!isFileManageBusy) renameTarget = null },
+                containerColor = theme.surfaceContainer,
+                title = {
+                    Text(
+                        text = if (activeRename.isDir) "重命名文件夹" else "重命名文件",
+                        color = theme.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    OutlinedTextField(
+                        value = renameName,
+                        onValueChange = { renameName = it },
+                        singleLine = true,
+                        enabled = !isFileManageBusy,
+                        placeholder = { Text("新名称", fontSize = 13.sp) },
+                        isError = renameErr != null,
+                        supportingText = if (renameErr != null) {
+                            { Text(renameErr, color = MaterialTheme.colorScheme.error, fontSize = 11.sp) }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy && FileManageValidator.validateEntryName(renameName) == null,
+                        onClick = {
+                            val trimmed = renameName.trim()
+                            if (trimmed == activeRename.name) {
+                                renameTarget = null
+                            } else {
+                                val parentDir = FileListParsing.parentPath(activeRename.path) ?: currentPath
+                                isFileManageBusy = true
+                                coroutineScope.launch {
+                                    val res = onMoveEntry(activeRename.path, parentDir, trimmed)
+                                    isFileManageBusy = false
+                                    res.onSuccess {
+                                        renameTarget = null
+                                        Toast.makeText(context, "已重命名为: $trimmed", Toast.LENGTH_SHORT).show()
+                                        loadCurrentDirectory()
+                                        if (searchOpen) searchRefreshSeq += 1
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, "重命名失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isFileManageBusy) "保存中…" else "确定", color = theme.primary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy,
+                        onClick = { renameTarget = null }
+                    ) {
+                        Text("取消", color = theme.textMuted)
+                    }
+                }
+            )
+        }
+
+        // 移动到弹窗
+        val activeMove = moveTarget
+        if (activeMove != null && onMoveEntry != null) {
+            val moveErr = FileManageValidator.validateMove(
+                sourcePath = activeMove.path,
+                sourceIsDir = activeMove.isDir,
+                destinationDir = moveDestination,
+                newName = activeMove.name
+            )
+            val quickDestinations = remember(currentPath, parentOfCurrent, canStepUp, directoryEntries, activeMove) {
+                buildList<Pair<String, String>> {
+                    if (canStepUp && parentOfCurrent != null) {
+                        add(".. 上一级" to parentOfCurrent)
+                    }
+                    directoryEntries
+                        .filter { it.isDir && !it.isOutsideLink && !FileManageValidator.isGitName(it.name) }
+                        .forEach { dir ->
+                            val dirPath = FileListParsing.joinPath(currentPath, dir.name)
+                            if (!dirPath.equals(activeMove.path, ignoreCase = true)) {
+                                add(dir.name to dirPath)
+                            }
+                        }
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { if (!isFileManageBusy) moveTarget = null },
+                containerColor = theme.surfaceContainer,
+                title = {
+                    Text(
+                        text = "移动到",
+                        color = theme.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = activeMove.name,
+                            color = theme.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (quickDestinations.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                            ) {
+                                quickDestinations.forEach { (label, destPath) ->
+                                    val selected = moveDestination.trim().equals(destPath, ignoreCase = true)
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (selected) theme.primary.copy(alpha = 0.16f) else theme.surfaceContainerLow,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) theme.primary else theme.outline
+                                        ),
+                                        modifier = Modifier.clickable(enabled = !isFileManageBusy) {
+                                            moveDestination = destPath
+                                        }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) theme.primary else theme.textPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = moveDestination,
+                            onValueChange = { moveDestination = it },
+                            singleLine = true,
+                            enabled = !isFileManageBusy,
+                            placeholder = { Text("目标文件夹绝对路径", fontSize = 12.5.sp) },
+                            isError = moveErr != null,
+                            supportingText = if (moveErr != null) {
+                                { Text(moveErr, color = MaterialTheme.colorScheme.error, fontSize = 11.sp) }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy && moveErr == null,
+                        onClick = {
+                            val dest = moveDestination.trim()
+                            isFileManageBusy = true
+                            coroutineScope.launch {
+                                val res = onMoveEntry(activeMove.path, dest, activeMove.name)
+                                isFileManageBusy = false
+                                res.onSuccess {
+                                    moveTarget = null
+                                    Toast.makeText(context, "已移动 ${activeMove.name}", Toast.LENGTH_SHORT).show()
+                                    loadCurrentDirectory()
+                                    if (searchOpen) searchRefreshSeq += 1
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "移动失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isFileManageBusy) "移动中…" else "移动", color = theme.primary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy,
+                        onClick = { moveTarget = null }
+                    ) {
+                        Text("取消", color = theme.textMuted)
+                    }
+                }
+            )
+        }
+
+        // 永久删除确认弹窗
+        val activeDelete = deleteTarget
+        if (activeDelete != null && onDeleteEntry != null) {
+            AlertDialog(
+                onDismissRequest = { if (!isFileManageBusy) deleteTarget = null },
+                containerColor = theme.surfaceContainer,
+                title = {
+                    Text(
+                        text = if (activeDelete.isDir) "删除文件夹" else "删除文件",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = activeDelete.name,
+                            color = theme.textPrimary,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = if (activeDelete.isDir) {
+                                "将永久删除该文件夹及其全部内容，无法从回收站恢复。"
+                            } else {
+                                "将永久删除该文件，无法从回收站恢复。"
+                            },
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy,
+                        onClick = {
+                            isFileManageBusy = true
+                            coroutineScope.launch {
+                                val res = onDeleteEntry(activeDelete.path)
+                                isFileManageBusy = false
+                                res.onSuccess {
+                                    deleteTarget = null
+                                    Toast.makeText(context, "已删除 ${activeDelete.name}", Toast.LENGTH_SHORT).show()
+                                    loadCurrentDirectory()
+                                    if (searchOpen) searchRefreshSeq += 1
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "删除失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (isFileManageBusy) "删除中…" else "永久删除",
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isFileManageBusy,
+                        onClick = { deleteTarget = null }
+                    ) {
+                        Text("取消", color = theme.textMuted)
+                    }
+                }
+            )
+        }
     }
 }
+
+private data class PendingFileManageTarget(
+    val path: String,
+    val name: String,
+    val isDir: Boolean
+)
 
 /**
  * 列表顶部 ".. (返回上一级)" 导航行项。

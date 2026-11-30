@@ -2846,6 +2846,55 @@ class PiApiClient(private val prefs: AppPreferences) {
         }
     }
 
+    /**
+     * 读取扩展斜杠命令的参数补全建议（pi-web 0.20.0 `#1829`）：
+     * POST /api/agent/{id} {"type":"get_argument_completions","name":"...","prefix":"..."}
+     * → {"success":true,"data":[{"value":"...","label":"...","description":"..."}] | null}
+     */
+    suspend fun getArgumentCompletions(
+        sessionId: String,
+        commandName: String,
+        prefix: String
+    ): Result<List<SlashArgumentCompletion>> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        if (sessionId.isBlank() || commandName.isBlank()) return@withContext Result.success(emptyList())
+        try {
+            val payload = JsonObject().apply {
+                addProperty("type", "get_argument_completions")
+                addProperty("name", commandName)
+                addProperty("prefix", prefix)
+            }
+            val encodedSessionId = FileListParsing.encodePathSegment(sessionId)
+            val req = Request.Builder()
+                .url("$baseUrl/api/agent/$encodedSessionId")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IOException("读取参数补全失败 (${resp.code})"))
+                }
+                val raw = resp.body?.string() ?: "{}"
+                val root = runCatching { JsonParser.parseString(raw).asSafeObject() }.getOrNull()
+                    ?: return@withContext Result.success(emptyList())
+                val arr = root.safeArray("data")
+                    ?: return@withContext Result.success(emptyList())
+                val out = mutableListOf<SlashArgumentCompletion>()
+                for (el in arr) {
+                    val o = el.asSafeObject() ?: continue
+                    val value = o.safeString("value") ?: continue
+                    if (value.isEmpty()) continue
+                    val label = o.safeString("label")?.takeIf { it.isNotBlank() } ?: value
+                    val description = o.safeString("description").orEmpty()
+                    out.add(SlashArgumentCompletion(value = value, label = label, description = description))
+                }
+                Result.success(out)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     /** 按 pi-web 的校验规则序列化图片：最多 10 张，data 必须是纯 base64、不带 data: 前缀。 */
     private fun imagesToJson(images: List<ChatImageInput>): JsonArray {
         val arr = JsonArray()
@@ -3244,6 +3293,105 @@ class PiApiClient(private val prefs: AppPreferences) {
                         errors = errors
                     )
                 )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 在指定目录下新建文件夹（pi-web 0.20.0）：
+     * POST /api/files/<parentPath>?type=mkdir，JSON body: {"name": "<folderName>"}
+     */
+    suspend fun createDirectory(parentPath: String, name: String): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        if (parentPath.isBlank()) return@withContext Result.failure(Exception("父目录路径不能为空"))
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return@withContext Result.failure(Exception("文件夹名称不能为空"))
+        try {
+            val encoded = FileListParsing.encodeFilePath(parentPath)
+            val body = gson.toJson(mapOf("name" to cleanName)).toRequestBody(jsonMediaType)
+            val req = Request.Builder()
+                .url("$baseUrl/api/files/$encoded?type=mkdir")
+                .post(body)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    val err = FileListParsing.parseError(raw) ?: "HTTP ${resp.code}"
+                    return@withContext Result.failure(IOException(err))
+                }
+                val json = runCatching { JsonParser.parseString(raw).asSafeObject() }.getOrNull()
+                Result.success(json?.safeString("path") ?: FileListParsing.joinPath(parentPath, cleanName))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 移动或重命名文件/文件夹（pi-web 0.20.0）：
+     * POST /api/files/<sourcePath>?type=move，JSON body: {"destination": "<destDir>", "name": "<newName>"}
+     * 同目录传入原父目录即可实现重命名。
+     */
+    suspend fun moveFileEntry(
+        sourcePath: String,
+        destinationDir: String,
+        newName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        if (sourcePath.isBlank() || destinationDir.isBlank()) {
+            return@withContext Result.failure(Exception("源路径或目标目录不能为空"))
+        }
+        val cleanName = newName.trim()
+        if (cleanName.isEmpty()) return@withContext Result.failure(Exception("名称不能为空"))
+        try {
+            val encoded = FileListParsing.encodeFilePath(sourcePath)
+            val payload = JsonObject().apply {
+                addProperty("destination", destinationDir)
+                addProperty("name", cleanName)
+            }
+            val req = Request.Builder()
+                .url("$baseUrl/api/files/$encoded?type=move")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    val err = FileListParsing.parseError(raw) ?: "HTTP ${resp.code}"
+                    return@withContext Result.failure(IOException(err))
+                }
+                val json = runCatching { JsonParser.parseString(raw).asSafeObject() }.getOrNull()
+                Result.success(json?.safeString("path") ?: FileListParsing.joinPath(destinationDir, cleanName))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 永久删除文件或文件夹（pi-web 0.20.0，无回收站）：
+     * POST /api/files/<targetPath>?type=delete，JSON body: {}
+     */
+    suspend fun deleteFileEntry(targetPath: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        if (targetPath.isBlank()) return@withContext Result.failure(Exception("路径不能为空"))
+        try {
+            val encoded = FileListParsing.encodeFilePath(targetPath)
+            val req = Request.Builder()
+                .url("$baseUrl/api/files/$encoded?type=delete")
+                .post("{}".toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    val err = FileListParsing.parseError(raw) ?: "HTTP ${resp.code}"
+                    return@withContext Result.failure(IOException(err))
+                }
+                Result.success(Unit)
             }
         } catch (e: Exception) {
             Result.failure(e)

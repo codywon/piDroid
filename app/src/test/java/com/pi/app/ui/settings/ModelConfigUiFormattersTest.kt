@@ -202,5 +202,33 @@ class ModelConfigUiFormattersTest {
         assertEquals("0.05", ModelConfigUiFormatters.sanitizeDecimalInput("0.05"))
         assertEquals("1.25", ModelConfigUiFormatters.sanitizeDecimalInput("1.2.5abc"))
     }
+
+    @Test
+    fun `removeModelsAt and toggleSelectionIndex support bulk model deletion`() {
+        val models = listOf(
+            ModelConfigItem(id = "m-0"),
+            ModelConfigItem(id = "m-1"),
+            ModelConfigItem(id = "m-2"),
+            ModelConfigItem(id = "m-3")
+        )
+
+        var selected = emptySet<Int>()
+        selected = ModelConfigUiFormatters.toggleSelectionIndex(selected, 1)
+        selected = ModelConfigUiFormatters.toggleSelectionIndex(selected, 3)
+        assertEquals(setOf(1, 3), selected)
+
+        selected = ModelConfigUiFormatters.toggleSelectionIndex(selected, 1)
+        assertEquals(setOf(3), selected)
+
+        // 批量删除多个下标并忽略越界项
+        val afterBulk = ModelConfigUiFormatters.removeModelsAt(models, setOf(0, 2, 99, -1))
+        assertEquals(listOf("m-1", "m-3"), afterBulk.map { it.id })
+
+        // 空集合不改动原列表
+        assertEquals(models, ModelConfigUiFormatters.removeModelsAt(models, emptySet()))
+
+        // 全选删除后返回空列表
+        assertTrue(ModelConfigUiFormatters.removeModelsAt(models, setOf(0, 1, 2, 3)).isEmpty())
+    }
 }
 

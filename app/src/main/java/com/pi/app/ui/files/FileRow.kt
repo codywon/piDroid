@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -69,6 +70,10 @@ internal fun FileRow(
     onOpenExternal: () -> Unit,
     onCopyPath: () -> Unit,
     onAtMention: () -> Unit,
+    onCreateSubfolder: (() -> Unit)? = null,
+    onRename: (() -> Unit)? = null,
+    onMove: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val theme = LocalAppTheme.current
@@ -214,6 +219,52 @@ internal fun FileRow(
                     onCopyPath()
                 }
             )
+            val canManage = !FileManageValidator.isGitName(entry.name)
+            val hasManageActions = canManage && (
+                (entry.isDir && onCreateSubfolder != null) ||
+                    onRename != null ||
+                    onMove != null ||
+                    onDelete != null
+                )
+            if (hasManageActions) {
+                HorizontalDivider(color = theme.outline, thickness = 0.6.dp)
+                if (entry.isDir && onCreateSubfolder != null) {
+                    DropdownMenuItem(
+                        text = { Text("在此新建文件夹…", color = theme.textPrimary, fontSize = 13.sp) },
+                        onClick = {
+                            menuExpanded = false
+                            onCreateSubfolder()
+                        }
+                    )
+                }
+                if (onRename != null) {
+                    DropdownMenuItem(
+                        text = { Text("重命名…", color = theme.textPrimary, fontSize = 13.sp) },
+                        onClick = {
+                            menuExpanded = false
+                            onRename()
+                        }
+                    )
+                }
+                if (onMove != null) {
+                    DropdownMenuItem(
+                        text = { Text("移动到…", color = theme.textPrimary, fontSize = 13.sp) },
+                        onClick = {
+                            menuExpanded = false
+                            onMove()
+                        }
+                    )
+                }
+                if (onDelete != null) {
+                    DropdownMenuItem(
+                        text = { Text("删除…", color = MaterialTheme.colorScheme.error, fontSize = 13.sp) },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        }
+                    )
+                }
+            }
         }
     }
 }

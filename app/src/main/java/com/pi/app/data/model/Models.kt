@@ -344,6 +344,13 @@ data class SlashCommand(
         }
 }
 
+/** 扩展斜杠命令的参数补全建议（pi-web 0.20.0 `get_argument_completions`） */
+data class SlashArgumentCompletion(
+    val value: String,
+    val label: String,
+    val description: String = ""
+)
+
 /** 文件目录项（GET /api/files/<path>?type=list） */
 data class FileEntry(
     val name: String,

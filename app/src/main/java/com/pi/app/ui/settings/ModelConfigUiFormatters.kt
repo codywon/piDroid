@@ -133,6 +133,18 @@ object ModelConfigUiFormatters {
     }
 
     /**
+     * 按下标集合批量移除模型（pi-web 0.20.0 `#1831` 批量删除草稿模型），越界下标自动忽略。
+     */
+    fun removeModelsAt(models: List<ModelConfigItem>, indices: Set<Int>): List<ModelConfigItem> {
+        if (indices.isEmpty()) return models
+        return models.filterIndexed { i, _ -> i !in indices }
+    }
+
+    /** 切换批量选择集合中的单个下标。 */
+    fun toggleSelectionIndex(selected: Set<Int>, index: Int): Set<Int> =
+        if (index in selected) selected - index else selected + index
+
+    /**
      * 校验单个提供商下的模型列表合法性（ID 不可为空、同一提供商下 ID 不可重复）。
      *
      * @return 若合法返回 `null`；若不合法返回中文错误提示。

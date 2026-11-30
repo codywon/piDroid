@@ -131,6 +131,13 @@ fun GlobalModelsConfigTab(
     var selectedDiscoverIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var modelQuery by remember { mutableStateOf("") }
     var rawJsonBuffer by remember { mutableStateOf("") }
+    // 自定义提供商模型批量删除选择态（pi-web 0.20.0 `#1831`：仅改草稿，保存后落盘）
+    var isBulkSelectMode by remember { mutableStateOf(false) }
+    var bulkSelectedModelIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    LaunchedEffect(selectedProviderName) {
+        isBulkSelectMode = false
+        bulkSelectedModelIndices = emptySet()
+    }
 
     // 模型连通性测速状态缓存（key = "${provider.lowercase()}/${modelId}"）与智能补全状态
     var modelPingResults by remember { mutableStateOf<Map<String, ModelPingResult>>(emptyMap()) }
@@ -1030,79 +1037,197 @@ fun GlobalModelsConfigTab(
                     }
 
                     item(key = "models_toolbar") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsSearchField(
-                                value = modelQuery,
-                                onValueChange = { modelQuery = it },
-                                placeholder = "搜索模型名称或 ID...",
-                                modifier = Modifier.weight(1f)
-                            )
-
-                            if (!currentProvider.isBuiltIn) {
-                                // ⚡ API 发现 按钮
+                        if (!currentProvider.isBuiltIn && isBulkSelectMode) {
+                            val visibleIndices = modelQueryMatched.map { it.index }.toSet()
+                            val selectedCount = bulkSelectedModelIndices.count { it in currentProvider.models.indices }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = theme.primary,
-                                    modifier = Modifier.clickable {
-                                        openDiscoverModelsDialog(currentProvider)
+                                    color = theme.surfaceContainerLow,
+                                    border = BorderStroke(1.dp, theme.outline),
+                                    modifier = Modifier.clickable(enabled = visibleIndices.isNotEmpty()) {
+                                        bulkSelectedModelIndices = bulkSelectedModelIndices + visibleIndices
                                     }
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    Text(
+                                        text = "全选",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = theme.textPrimary,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
-                                    ) {
-                                        Text(
-                                            text = "⚡ API 发现",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = theme.onPrimary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
+                                    )
                                 }
 
-                                // + 新增 按钮（创建新模型并立即呼出 ModalBottomSheet 精调抽屉）
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = theme.surfaceContainerLow,
+                                    border = BorderStroke(1.dp, theme.outline),
+                                    modifier = Modifier.clickable(enabled = selectedCount > 0) {
+                                        bulkSelectedModelIndices = emptySet()
+                                    }
+                                ) {
+                                    Text(
+                                        text = "清空",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (selectedCount > 0) theme.textPrimary else theme.textMuted,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.weight(1f))
+
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selectedCount > 0) dangerColor else theme.surfaceContainerLow,
+                                    border = if (selectedCount > 0) null else BorderStroke(1.dp, theme.outline),
+                                    modifier = Modifier.clickable(enabled = selectedCount > 0) {
+                                        val validIndices = bulkSelectedModelIndices.filter { it in currentProvider.models.indices }.toSet()
+                                        if (validIndices.isNotEmpty()) {
+                                            val updatedModels = ModelConfigUiFormatters.removeModelsAt(currentProvider.models, validIndices)
+                                            val updatedProv = currentProvider.copy(models = updatedModels)
+                                            providers = providers.map { if (it.name == currentProvider.name) updatedProv else it }
+                                            selectedModelIndex = 0
+                                            selectedModelId = updatedModels.firstOrNull()?.id
+                                            bulkSelectedModelIndices = emptySet()
+                                            isBulkSelectMode = false
+                                            Toast.makeText(
+                                                context,
+                                                "已从草稿移除 ${validIndices.size} 个模型，保存后生效",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (selectedCount > 0) "删除 ($selectedCount)" else "删除",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selectedCount > 0) Color.White else theme.textMuted,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                    )
+                                }
+
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = theme.surfaceContainerLow,
                                     border = BorderStroke(1.dp, theme.outline),
                                     modifier = Modifier.clickable {
-                                        val newId = ModelConfigUiFormatters.nextCustomModelId(currentProvider.models)
-                                        val newModel = ModelConfigItem(
-                                            id = newId,
-                                            name = "自定义新增模型",
-                                            reasoning = true,
-                                            hasVision = false,
-                                            contextWindow = 128_000L,
-                                            maxTokens = 16_384L
-                                        )
-                                        val updatedProv = currentProvider.copy(models = listOf(newModel) + currentProvider.models)
-                                        providers = providers.map { if (it.name == currentProvider.name) updatedProv else it }
-                                        modelQuery = ""
-                                        selectedModelIndex = 0
-                                        selectedModelId = newId
-                                        isAdvancedExpanded = false
-                                        showModelEditorSheet = true
+                                        isBulkSelectMode = false
+                                        bulkSelectedModelIndices = emptySet()
                                     }
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    Text(
+                                        text = "完成",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = theme.primary,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SettingsSearchField(
+                                    value = modelQuery,
+                                    onValueChange = { modelQuery = it },
+                                    placeholder = "搜索模型名称或 ID...",
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                if (!currentProvider.isBuiltIn) {
+                                    // ⚡ API 发现 按钮
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = theme.primary,
+                                        modifier = Modifier.clickable {
+                                            openDiscoverModelsDialog(currentProvider)
+                                        }
                                     ) {
-                                        Text(
-                                            text = "+ 新增",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = theme.textPrimary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                        ) {
+                                            Text(
+                                                text = "⚡ API 发现",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = theme.onPrimary,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+
+                                    // + 新增 按钮（创建新模型并立即呼出 ModalBottomSheet 精调抽屉）
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = theme.surfaceContainerLow,
+                                        border = BorderStroke(1.dp, theme.outline),
+                                        modifier = Modifier.clickable {
+                                            val newId = ModelConfigUiFormatters.nextCustomModelId(currentProvider.models)
+                                            val newModel = ModelConfigItem(
+                                                id = newId,
+                                                name = "自定义新增模型",
+                                                reasoning = true,
+                                                hasVision = false,
+                                                contextWindow = 128_000L,
+                                                maxTokens = 16_384L
+                                            )
+                                            val updatedProv = currentProvider.copy(models = listOf(newModel) + currentProvider.models)
+                                            providers = providers.map { if (it.name == currentProvider.name) updatedProv else it }
+                                            modelQuery = ""
+                                            selectedModelIndex = 0
+                                            selectedModelId = newId
+                                            isAdvancedExpanded = false
+                                            showModelEditorSheet = true
+                                        }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                        ) {
+                                            Text(
+                                                text = "+ 新增",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = theme.textPrimary,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+
+                                    // 选择（批量删除模型，pi-web 0.20.0 #1831）
+                                    if (currentProvider.models.isNotEmpty()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = theme.surfaceContainerLow,
+                                            border = BorderStroke(1.dp, theme.outline),
+                                            modifier = Modifier.clickable {
+                                                isBulkSelectMode = true
+                                                bulkSelectedModelIndices = emptySet()
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "选择",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = theme.textPrimary,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.5.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1131,19 +1256,39 @@ fun GlobalModelsConfigTab(
                                     }
                                     val pingKey = "${currentProvider.name.lowercase()}/${m.id}"
                                     val pingState = modelPingResults[pingKey]
+                                    val inBulkMode = !currentProvider.isBuiltIn && isBulkSelectMode
+                                    val isBulkChecked = inBulkMode && (origIdx in bulkSelectedModelIndices)
 
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .background(if (isBulkChecked) theme.primary.copy(alpha = 0.08f) else Color.Transparent)
                                             .clickable {
-                                                selectedModelIndex = origIdx
-                                                selectedModelId = m.id
-                                                isAdvancedExpanded = false
-                                                showModelEditorSheet = true
+                                                if (inBulkMode) {
+                                                    bulkSelectedModelIndices = ModelConfigUiFormatters.toggleSelectionIndex(
+                                                        bulkSelectedModelIndices,
+                                                        origIdx
+                                                    )
+                                                } else {
+                                                    selectedModelIndex = origIdx
+                                                    selectedModelId = m.id
+                                                    isAdvancedExpanded = false
+                                                    showModelEditorSheet = true
+                                                }
                                             }
                                             .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        if (inBulkMode) {
+                                            Icon(
+                                                imageVector = if (isBulkChecked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                                contentDescription = if (isBulkChecked) "已选" else "未选",
+                                                tint = if (isBulkChecked) theme.primary else theme.textMuted,
+                                                modifier = Modifier
+                                                    .padding(end = 10.dp)
+                                                    .size(20.dp)
+                                            )
+                                        }
                                         // 左侧：第一行模型 ID + 能力微章；第二行显示名 + 上下文/输出规格摘要
                                         Column(
                                             modifier = Modifier
@@ -1182,57 +1327,59 @@ fun GlobalModelsConfigTab(
                                             )
                                         }
 
-                                        // 右侧：行内一键「⚡ 测速」（或实测延迟）胶囊按钮 + 右箭头 ›
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            val pingLabel = when {
-                                                pingState?.isTesting == true -> "⚡ ..."
-                                                pingState?.ok == true && pingState.latencyMs != null -> "⚡ ${pingState.latencyMs}ms"
-                                                pingState?.ok == true -> "⚡ 正常"
-                                                pingState?.ok == false -> "⚡ 失败"
-                                                else -> "⚡ 测速"
-                                            }
-                                            val pingColor = when {
-                                                pingState?.isTesting == true -> theme.primary
-                                                pingState?.ok == true -> theme.success
-                                                pingState?.ok == false -> dangerColor
-                                                else -> theme.textSecondary
-                                            }
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = theme.surfaceContainer,
-                                                border = BorderStroke(
-                                                    0.6.dp,
-                                                    when {
-                                                        pingState?.ok == true -> theme.success.copy(alpha = 0.4f)
-                                                        pingState?.ok == false -> dangerColor.copy(alpha = 0.4f)
-                                                        else -> theme.outline.copy(alpha = 0.6f)
-                                                    }
-                                                ),
-                                                modifier = Modifier.clickable(enabled = pingState?.isTesting != true) {
-                                                    triggerModelPing(currentProvider, m, showToastOnFinish = true)
-                                                }
+                                        // 右侧：行内一键「⚡ 测速」（或实测延迟）胶囊按钮 + 右箭头 ›（批量选择模式下隐藏避免误触）
+                                        if (!inBulkMode) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Text(
-                                                    text = pingLabel,
-                                                    fontSize = 10.5.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = if (pingState?.ok != null) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = pingColor,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.5.dp)
+                                                val pingLabel = when {
+                                                    pingState?.isTesting == true -> "⚡ ..."
+                                                    pingState?.ok == true && pingState.latencyMs != null -> "⚡ ${pingState.latencyMs}ms"
+                                                    pingState?.ok == true -> "⚡ 正常"
+                                                    pingState?.ok == false -> "⚡ 失败"
+                                                    else -> "⚡ 测速"
+                                                }
+                                                val pingColor = when {
+                                                    pingState?.isTesting == true -> theme.primary
+                                                    pingState?.ok == true -> theme.success
+                                                    pingState?.ok == false -> dangerColor
+                                                    else -> theme.textSecondary
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = theme.surfaceContainer,
+                                                    border = BorderStroke(
+                                                        0.6.dp,
+                                                        when {
+                                                            pingState?.ok == true -> theme.success.copy(alpha = 0.4f)
+                                                            pingState?.ok == false -> dangerColor.copy(alpha = 0.4f)
+                                                            else -> theme.outline.copy(alpha = 0.6f)
+                                                        }
+                                                    ),
+                                                    modifier = Modifier.clickable(enabled = pingState?.isTesting != true) {
+                                                        triggerModelPing(currentProvider, m, showToastOnFinish = true)
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = pingLabel,
+                                                        fontSize = 10.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = if (pingState?.ok != null) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = pingColor,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.5.dp)
+                                                    )
+                                                }
+
+                                                Icon(
+                                                    imageVector = Icons.Default.ChevronRight,
+                                                    contentDescription = "调校模型参数",
+                                                    tint = theme.textMuted,
+                                                    modifier = Modifier.size(16.dp)
                                                 )
                                             }
-
-                                            Icon(
-                                                imageVector = Icons.Default.ChevronRight,
-                                                contentDescription = "调校模型参数",
-                                                tint = theme.textMuted,
-                                                modifier = Modifier.size(16.dp)
-                                            )
                                         }
                                     }
                                 }

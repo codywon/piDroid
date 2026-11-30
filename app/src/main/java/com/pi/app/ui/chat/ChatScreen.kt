@@ -264,6 +264,8 @@ fun ChatScreen(
     onLoadGitDiff: suspend (String) -> Result<GitDiffResult> = { Result.success(GitDiffResult()) },
     /** 读取斜杠命令列表（pi 的 agent get_commands：扩展命令 / prompt 模板 / 技能） */
     onLoadCommands: suspend () -> Result<List<SlashCommand>> = { Result.success(emptyList()) },
+    /** 读取扩展斜杠命令的参数补全（pi-web 0.20.0 get_argument_completions） */
+    onGetArgumentCompletions: (suspend (commandName: String, prefix: String) -> Result<List<SlashArgumentCompletion>>)? = null,
     /**
      * 扩展的阻塞式对话框（pi-web `extension_ui_request`）。
      *
@@ -498,10 +500,16 @@ fun ChatScreen(
     // 斜杠命令面板（扩展命令 / prompt 模板 / 技能）：跟随输入框里的 "/" 自动展开，按会话隔离避免跨项目残留
     var commands by remember(sessionId) { mutableStateOf<List<SlashCommand>>(emptyList()) }
     var isLoadingCommands by remember(sessionId) { mutableStateOf(false) }
+    var hasLoadedCommands by remember(sessionId) { mutableStateOf(false) }
+    var argCompletions by remember(sessionId) { mutableStateOf<List<SlashArgumentCompletion>>(emptyList()) }
+    var suppressedArgCompletionText by remember(sessionId) { mutableStateOf<String?>(null) }
     // 会话被重建（set_tools 跨越仅聊天边界）后，旧会话的命令清单不再属于当前会话
     LaunchedEffect(sessionId, commandsRevision) {
         commands = emptyList()
         isLoadingCommands = false
+        hasLoadedCommands = false
+        argCompletions = emptyList()
+        suppressedArgCompletionText = null
     }
 
     // 图片与文件附件选择器（按会话隔离：切会话后不会把上个会话的附件带过去）
@@ -2011,12 +2019,124 @@ fun ChatScreen(
                             }
                         }
                         LaunchedEffect(showSlashMenu, sessionId, commandsRevision) {
-                            if (showSlashMenu && commands.isEmpty() && !isLoadingCommands) {
+                            if (showSlashMenu && !hasLoadedCommands && !isLoadingCommands) {
                                 isLoadingCommands = true
                                 try {
-                                    onLoadCommands().onSuccess { commands = it }
+                                    onLoadCommands().onSuccess {
+                                        commands = it
+                                        hasLoadedCommands = true
+                                    }
                                 } finally {
                                     isLoadingCommands = false
+                                }
+                            }
+                        }
+                        // ── 扩展斜杠命令参数补全（pi-web 0.20.0 `#1829`） ──
+                        val argTarget = remember(inputText, showSlashMenu, extensionUiDialog) {
+                            if (showSlashMenu || extensionUiDialog != null) null
+                            else SlashArgumentCompletionHelper.detectTarget(inputText)
+                        }
+                        LaunchedEffect(argTarget, sessionId, commandsRevision, commands, hasLoadedCommands, suppressedArgCompletionText) {
+                            val target = argTarget
+                            if (target == null || onGetArgumentCompletions == null || inputText == suppressedArgCompletionText) {
+                                argCompletions = emptyList()
+                                return@LaunchedEffect
+                            }
+                            var resolvedCommands = commands
+                            if (!hasLoadedCommands && !isLoadingCommands) {
+                                isLoadingCommands = true
+                                try {
+                                    onLoadCommands().onSuccess {
+                                        commands = it
+                                        resolvedCommands = it
+                                        hasLoadedCommands = true
+                                    }
+                                } finally {
+                                    isLoadingCommands = false
+                                }
+                            }
+                            if (!SlashArgumentCompletionHelper.isExtensionCommand(target.commandName, resolvedCommands)) {
+                                argCompletions = emptyList()
+                                return@LaunchedEffect
+                            }
+                            // 对齐上游 100ms 防抖；若期间文本或会话变化，LaunchedEffect 会自动取消旧协程
+                            delay(100)
+                            val res = onGetArgumentCompletions(target.commandName, target.prefix)
+                            argCompletions = res.getOrElse { emptyList() }
+                        }
+                        if (!showSlashMenu && argTarget != null && argCompletions.isNotEmpty() && inputText != suppressedArgCompletionText) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = theme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, theme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "/${argTarget.commandName} 参数建议",
+                                            fontSize = 10.5.sp,
+                                            color = theme.textMuted,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "${argCompletions.size} 项",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = theme.textMuted
+                                        )
+                                    }
+                                    LazyColumn(modifier = Modifier.heightIn(max = 180.dp)) {
+                                        itemsIndexed(
+                                            items = argCompletions,
+                                            key = { idx, item -> "$idx:${item.value}" }
+                                        ) { _, item ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        val (nextText, _) = SlashArgumentCompletionHelper.applyCompletion(
+                                                            inputText,
+                                                            argTarget,
+                                                            item.value
+                                                        )
+                                                        suppressedArgCompletionText = nextText
+                                                        argCompletions = emptyList()
+                                                        updateDraft(nextText)
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = item.label,
+                                                    fontSize = 12.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = theme.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (item.description.isNotBlank()) {
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(
+                                                        text = item.description,
+                                                        fontSize = 10.5.sp,
+                                                        color = theme.textMuted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

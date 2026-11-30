@@ -48,8 +48,16 @@ data class QuotedSession(
 
 object SessionReferenceBlocks {
 
-    private const val OPEN = "<session-reference"
     private const val CLOSE = "</session-reference>"
+
+    /**
+     * 对齐上游 pi-web `lib/session-reference-block.ts` (#1837)：
+     * 只有携带至少一个 `key="value"` 属性的开标签才视为引用块起点。
+     * 讨论该功能的正文可能出现裸 `<session-reference>`，若不要求属性，
+     * 会把从裸标签到后面真实 `</session-reference>` 之间的全部正文吞掉。
+     */
+    private val OPEN_TAG_REGEX = Regex("""<session-reference(?:\s+[a-zA-Z-]+="[^"]*")+\s*>""")
+    private val ANY_TAG_REGEX = Regex("""<session-reference(?:\s+[a-zA-Z-]+="[^"]*")+\s*>|</session-reference>""")
 
     /** 上游写在正文前的那行英文说明（给模型的，界面不需要重复一遍） */
     private const val NOTE_PREFIX = "Quoted from an earlier conversation"
@@ -61,29 +69,51 @@ object SessionReferenceBlocks {
      */
     fun split(text: String): List<MessageSegment> {
         if (text.isBlank()) return emptyList()
-        if (!text.contains(OPEN)) return listOf(MessageSegment.Markdown(text))
+        if (!text.contains("<session-reference")) return listOf(MessageSegment.Markdown(text))
 
         val segments = mutableListOf<MessageSegment>()
         var cursor = 0
-        while (true) {
-            val open = text.indexOf(OPEN, cursor)
-            if (open < 0) break
-            val tagEnd = text.indexOf('>', open)
-            if (tagEnd < 0) break
-            val close = text.indexOf(CLOSE, tagEnd + 1)
-            if (close < 0) break
+        for (match in OPEN_TAG_REGEX.findAll(text)) {
+            val openStart = match.range.first
+            if (openStart < cursor) continue
+            val bodyStart = match.range.last + 1
+            val closeAt = closingTagIndex(text, bodyStart)
+            if (closeAt < 0) break
 
-            if (open > cursor) segments.add(MessageSegment.Markdown(text.substring(cursor, open)))
+            if (openStart > cursor) {
+                segments.add(MessageSegment.Markdown(text.substring(cursor, openStart)))
+            }
+            val openTag = match.value
+            val attrsRaw = openTag.removePrefix("<session-reference").removeSuffix(">")
             segments.add(
                 MessageSegment.Reference(
-                    parseBlock(text.substring(open + OPEN.length, tagEnd), text.substring(tagEnd + 1, close))
+                    parseBlock(attrsRaw, text.substring(bodyStart, closeAt))
                 )
             )
-            cursor = close + CLOSE.length
+            cursor = closeAt + CLOSE.length
         }
         if (cursor == 0) return listOf(MessageSegment.Markdown(text))
         if (cursor < text.length) segments.add(MessageSegment.Markdown(text.substring(cursor)))
         return segments
+    }
+
+    /**
+     * 找到与 `from` 之前开标签配对的闭合 `</session-reference>` 位置，支持嵌套引用块。
+     * 若正文手写了未闭合的内部开标签，则回退到首个闭合标签；若无闭合标签则返回 -1。
+     */
+    private fun closingTagIndex(text: String, from: Int): Int {
+        var depth = 1
+        var firstClose = -1
+        for (match in ANY_TAG_REGEX.findAll(text, from)) {
+            if (match.value == CLOSE) {
+                if (firstClose < 0) firstClose = match.range.first
+                depth -= 1
+                if (depth == 0) return match.range.first
+            } else {
+                depth += 1
+            }
+        }
+        return firstClose
     }
 
     /** 把整条消息压成一行可读文本（用于会话搜索命中、复制等不需要折叠的场景）。 */
@@ -131,9 +161,10 @@ object SessionReferenceBlocks {
         return out
     }
 
-    /** 与上游 `attribute()` 的转义顺序相反：`&amp;` 最后还原，避免二次解码。 */
+    /** 与上游 `unescapeAttribute()` 的转义顺序相反：`&amp;` 最后还原，避免二次解码。 */
     private fun unescape(value: String): String = value
         .replace("&quot;", "\"")
+        .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")

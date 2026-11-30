@@ -130,4 +130,48 @@ class SessionReferenceBlocksTest {
     fun `blank input yields no segments`() {
         Assert.assertTrue(SessionReferenceBlocks.split("   ").isEmpty())
     }
+
+    @Test
+    fun `bare session-reference mention in prose does not swallow following content`() {
+        // 对齐 pi-web #1837：正文中讨论裸 <session-reference> 时，不得把后面的正文与真实引用块吞并
+        val text = "如果正文提到 <session-reference> 标签，后面还有真正的引用：" +
+            block("title=\"真实会话\" id=\"real-1\" messages=\"5\"", "真实正文")
+
+        val segments = SessionReferenceBlocks.split(text)
+
+        Assert.assertEquals(2, segments.size)
+        Assert.assertEquals(
+            "如果正文提到 <session-reference> 标签，后面还有真正的引用：",
+            (segments[0] as MessageSegment.Markdown).text
+        )
+        val quote = (segments[1] as MessageSegment.Reference).quote
+        Assert.assertEquals("真实会话", quote.title)
+        Assert.assertEquals("real-1", quote.id)
+        Assert.assertEquals("真实正文", quote.body)
+    }
+
+    @Test
+    fun `bare open and close tags without attributes stay plain markdown`() {
+        val text = "示例：<session-reference>正文</session-reference> 结束"
+
+        val segments = SessionReferenceBlocks.split(text)
+
+        Assert.assertEquals(1, segments.size)
+        Assert.assertEquals(text, (segments.single() as MessageSegment.Markdown).text)
+    }
+
+    @Test
+    fun `nested session-reference block keeps inner block inside outer body`() {
+        val inner = block("title=\"内层\" id=\"in-1\"", "内层正文")
+        val outer = block("title=\"外层\" id=\"out-1\"", "外层前\n$inner\n外层后")
+
+        val segments = SessionReferenceBlocks.split(outer)
+
+        Assert.assertEquals(1, segments.size)
+        val quote = (segments.single() as MessageSegment.Reference).quote
+        Assert.assertEquals("外层", quote.title)
+        Assert.assertTrue(quote.body.contains("外层前"))
+        Assert.assertTrue(quote.body.contains("<session-reference title=\"内层\""))
+        Assert.assertTrue(quote.body.contains("外层后"))
+    }
 }

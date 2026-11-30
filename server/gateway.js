@@ -1161,8 +1161,8 @@ const LONG_UPSTREAM_TTFB_DEADLINE_MS = 120000;
 const UPLOAD_TTFB_DEADLINE_MS = 600000;
 function resolveUpstreamDeadlineMs(req) {
   const url = String((req && req.url) || '').toLowerCase();
-  // POST /api/files/<dir>?type=upload&conflict=…
-  if (url.includes('/upload') || url.includes('type=upload')) {
+  // POST /api/files/<dir>?type=upload&conflict=…（精确匹配 type=upload，避免把 type=upload-check 误放宽到 10 分钟）
+  if (url.includes('/upload') || /[?&]type=upload(?:&|$)/.test(url)) {
     return UPLOAD_TTFB_DEADLINE_MS;
   }
   // 同一路径 `POST /api/agent/<id>` 上的命令不是一个量级：compact 要等一次完整的摘要生成
@@ -1176,12 +1176,52 @@ function resolveUpstreamDeadlineMs(req) {
   if (
     url.includes('/compact') ||
     url.includes('/export') ||
-    url.includes('type=preview') ||
+    /[?&]type=preview(?:&|$)/.test(url) ||
+    /[?&]type=delete(?:&|$)/.test(url) ||
     url.includes('/files/raw')
   ) {
     return LONG_UPSTREAM_TTFB_DEADLINE_MS;
   }
   return UPSTREAM_TTFB_DEADLINE_MS;
+}
+
+/** 识别 pi-web `/api/files/<path>` 的文件写操作，成功后需要失效对应的 file-index / git-status 缓存。 */
+function parseFileWriteMutation(req) {
+  if (!req || String(req.method || '').toUpperCase() !== 'POST') return null;
+  const rawUrl = String(req.url || '');
+  const qIndex = rawUrl.indexOf('?');
+  const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
+  if (!pathname.startsWith('/api/files/')) return null;
+  const params = new URLSearchParams(qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '');
+  const type = (params.get('type') || 'upload').toLowerCase();
+  if (type !== 'upload' && type !== 'mkdir' && type !== 'move' && type !== 'delete') return null;
+  if (type === 'move') {
+    // move 的 destination 在 JSON body 中，流式代理不读取 body，保守清空全部缓存
+    return { type, targetPath: null };
+  }
+  const rest = pathname.slice('/api/files/'.length);
+  try {
+    const decoded = rest
+      .split('/')
+      .filter(Boolean)
+      .map((seg) => decodeURIComponent(seg))
+      .join('/');
+    return { type, targetPath: decoded || null };
+  } catch {
+    return { type, targetPath: null };
+  }
+}
+
+const upstreamCaches = [];
+
+function invalidateCachesForFileWrite(req) {
+  const mutation = parseFileWriteMutation(req);
+  if (!mutation) return 0;
+  let removed = 0;
+  for (const cache of upstreamCaches) {
+    removed += cache.invalidatePath(mutation.targetPath);
+  }
+  return removed;
 }
 
 const proxy = createProxyMiddleware({
@@ -1244,6 +1284,9 @@ const proxy = createProxyMiddleware({
         recordUpstreamLatency(elapsed);
         if (elapsed > UPSTREAM_SLOW_MS) recordSlowUpstream(elapsed, req);
       }
+      if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 300) {
+        invalidateCachesForFileWrite(req);
+      }
       if (isEventStreamResponse(proxyRes.headers)) {
         guardEventStreamIdle(proxyRes, req, res);
       }
@@ -1304,6 +1347,7 @@ for (const route of CACHED_ROUTES) {
     ttlMs: route.ttlMs,
     fetchStatus: (cwd) => fetchUpstreamJson(route.path, cwd)
   });
+  upstreamCaches.push(cache);
   app.get(route.path, authMiddleware, async (req, res, next) => {
     const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
     if (!cwd) return next();
@@ -1715,5 +1759,6 @@ module.exports = {
   LONG_UPSTREAM_TTFB_DEADLINE_MS,
   UPLOAD_TTFB_DEADLINE_MS,
   resolveUpstreamDeadlineMs,
+  parseFileWriteMutation,
   armUpstreamDeadline
 };

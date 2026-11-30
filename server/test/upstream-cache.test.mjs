@@ -101,3 +101,27 @@ test("never caches a failed upstream response", async () => {
   assert.equal(retry.source, "miss", "a 502 must not be served for the next two minutes");
   assert.equal(calls.length, 2);
 });
+
+test("invalidatePath evicts matching and ancestor/descendant cwds without touching unrelated repos", async () => {
+  const { cache } = makeCache();
+  await cache.get("D:\\work\\repo-a");
+  await cache.get("D:\\work\\repo-b");
+
+  const removed = cache.invalidatePath("D:/work/repo-a/src/new-folder");
+  assert.equal(removed, 1);
+
+  const aAfter = await cache.get("D:\\work\\repo-a");
+  const bAfter = await cache.get("D:\\work\\repo-b");
+  assert.equal(aAfter.source, "miss", "affected repo must be re-fetched");
+  assert.equal(bAfter.source, "fresh", "unrelated repo stays cached");
+});
+
+test("invalidatePath with null clears all cached entries (cross-folder move)", async () => {
+  const { cache } = makeCache();
+  await cache.get("D:\\work\\repo-a");
+  await cache.get("D:\\work\\repo-b");
+
+  assert.equal(cache.invalidatePath(null), 2);
+  assert.equal((await cache.get("D:\\work\\repo-a")).source, "miss");
+  assert.equal((await cache.get("D:\\work\\repo-b")).source, "miss");
+});

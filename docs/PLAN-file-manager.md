@@ -42,9 +42,9 @@
 
 ### 由决策派生的硬约束
 
-1. **不做目录级危险操作**：pi-web 的文件 API 只有 `GET`（list/read/download/meta/preview/watch）与
-   `POST`（upload/upload-check/allow-link），**没有 rename / delete / mkdir / zip**。
-   手机端不得自造这类接口（那会绕开 pi-web 的授权模型）。
+1. **文件写操作必须走 pi-web 官方接口**：pi-web 0.20.0 起在 `POST /api/files/{path}` 下提供了
+   `upload` / `upload-check` / `allow-link` / `mkdir` / `move` / `delete`（均受服务端允许根与 `.git`/worktree 保护约束）；
+   手机端不得自造绕过 pi-web 授权模型的私有写接口。
 2. **下载必须走 OkHttp + `Authorization` 头**：网关只认 Bearer（`server/gateway.js:354`），
    `?token=` 仅对 `/events` 放行（`QUERY_TOKEN_PATH_PATTERN`）。所以 `DownloadManager`、裸 URL、`<a download>` 一律不可用。
 3. **图片预览走 `type=download` 而不是 `type=read`**：后者对 >10MB 图片返回 `413`（`app/api/files/[...path]/route.ts` read 分支）。
@@ -113,8 +113,11 @@ pi-web 特意把 `//host` 合并进首段；若后续要支持 UNC 需按上游�
 
 | type | 参数 | 返回 |
 |---|---|---|
-| `upload` | `?conflict=error\|overwrite\|skip` + multipart `files` | `{uploaded[],skipped[],errors[{name,error}]}`；部分失败 `207`；`error` 策略遇重名 `409 {conflicts[],nonReplaceable[]}` |
-| `upload-check` | JSON `{fileNames:string[]}` | `{conflicts[],nonReplaceable[]}` |
+| `upload` | `?conflict=error\|overwrite\|skip` + multipart `files`（可选 `paths` 相对路径） | `{uploaded[],skipped[],errors[{name,error}]}`；部分失败 `207`；`error` 策略遇重名 `409 {conflicts[],nonReplaceable[]}` |
+| `upload-check` | JSON `{paths:string[]}`（pi-web 0.20.0 起由 `fileNames` 更名为 `paths`） | `{conflicts[],nonReplaceable[]}` |
+| `mkdir` | JSON `{name:string}`（路径段为父目录） | `{path}` |
+| `move` | JSON `{destination:string, name:string}`（路径段为源条目；同目录即重命名） | `{path}` |
+| `delete` | JSON `{}`（路径段为目标条目；无回收站） | `{ok:true}` |
 | `allow-link` | JSON `{target}` | `{path}`（V1 不调用） |
 
 ### 4.3 搜索与变更

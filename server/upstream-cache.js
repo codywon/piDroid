@@ -70,6 +70,49 @@ class UpstreamCache {
   }
 
   /**
+   * 归一化路径以便跨斜杠与大小写比对父子包含关系（Windows 大小写不敏感）。
+   * @param {string} raw
+   * @returns {string}
+   */
+  static normalizeKey(raw) {
+    const cleaned = String(raw || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+  }
+
+  /**
+   * 失效与 targetPath 存在包含关系（同一目录、其父目录或其子目录）的缓存项。
+   * 传入空值时清空全部缓存（如 move 跨目录场景无法仅凭源路径判断目标仓库）。
+   * @param {string | null | undefined} [targetPath]
+   * @returns {number} 被驱逐的缓存条数
+   */
+  invalidatePath(targetPath) {
+    if (!targetPath) {
+      const count = this.entries.size;
+      this.entries.clear();
+      return count;
+    }
+    const target = UpstreamCache.normalizeKey(targetPath);
+    if (!target) return 0;
+    let removed = 0;
+    for (const cwd of Array.from(this.entries.keys())) {
+      const norm = UpstreamCache.normalizeKey(cwd);
+      if (
+        norm === target ||
+        target.startsWith(`${norm}/`) ||
+        norm.startsWith(`${target}/`)
+      ) {
+        this.entries.delete(cwd);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  clear() {
+    this.entries.clear();
+  }
+
+  /**
    * @param {string} cwd
    * @returns {Promise<{source:'fresh'|'stale'|'miss', response?:object}>}
    */

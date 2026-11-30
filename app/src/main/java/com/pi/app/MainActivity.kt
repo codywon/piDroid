@@ -3460,6 +3460,10 @@ class MainActivity : ComponentActivity() {
                         val sid = activeSessionId
                         if (sid.isBlank()) Result.success(emptyList()) else apiClient.getCommands(sid)
                     },
+                    onGetArgumentCompletions = { name, prefix ->
+                        val sid = activeSessionId
+                        if (sid.isBlank()) Result.success(emptyList()) else apiClient.getArgumentCompletions(sid, name, prefix)
+                    },
                     // 新建对话还没有会话可问，传 null 让权限面板不显示「查看工具定义」入口
                     onLoadToolDefinitions = if (activeSessionId.isBlank()) null else {
                         { apiClient.getSessionTools(activeSessionId) }
@@ -4198,6 +4202,15 @@ class MainActivity : ComponentActivity() {
                         lifecycleScope.launch {
                             apiClient.validateRemoteDirectory(newDir)
                         }
+                    },
+                    onCreateFolder = { parentDir, name ->
+                        apiClient.createDirectory(parentDir, name)
+                    },
+                    onMoveEntry = { sourcePath, destinationDir, newName ->
+                        apiClient.moveFileEntry(sourcePath, destinationDir, newName)
+                    },
+                    onDeleteEntry = { targetPath ->
+                        apiClient.deleteFileEntry(targetPath)
                     }
                 )
             }
