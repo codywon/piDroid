@@ -56,7 +56,12 @@ function listSessionFiles(dir = SESSIONS_DIR) {
         continue;
       }
       if (!entry.name.endsWith('.jsonl')) continue;
-      const stat = fs.statSync(abs);
+      let stat;
+      try {
+        stat = fs.statSync(abs);
+      } catch {
+        continue;
+      }
       out.push({
         absPath: abs,
         relPath,
@@ -105,16 +110,6 @@ function selectCandidates(files, { nowMs = Date.now(), minBytes = MIN_BYTES, max
   return { selected, skippedReferenced };
 }
 
-function sha256File(absPath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    createReadStream(absPath)
-      .on('data', (chunk) => hash.update(chunk))
-      .on('error', reject)
-      .on('end', () => resolve(hash.digest('hex')));
-  });
-}
-
 async function gzipWithHash(absPath, gzPath) {
   fs.mkdirSync(path.dirname(gzPath), { recursive: true });
   const hash = crypto.createHash('sha256');
@@ -149,10 +144,50 @@ function readManifest() {
   }
 }
 
-function writeManifest(entries) {
-  fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
-  fs.writeFileSync(MANIFEST_PATH, JSON.stringify(entries, null, 2), 'utf8');
-  fs.writeFileSync(INDEX_PATH, entries.map((entry) => JSON.stringify(entry)).join('\n') + (entries.length ? '\n' : ''), 'utf8');
+function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function writeManifest(entries, { archiveDir = ARCHIVE_DIR, manifestPath = MANIFEST_PATH, indexPath = INDEX_PATH } = {}) {
+  fs.mkdirSync(archiveDir, { recursive: true });
+  writeFileAtomic(manifestPath, JSON.stringify(entries, null, 2));
+  writeFileAtomic(indexPath, entries.map((entry) => JSON.stringify(entry)).join('\n') + (entries.length ? '\n' : ''));
+}
+
+async function archiveSingleFile(file, manifest, opts = {}) {
+  const archiveDir = opts.archiveDir || ARCHIVE_DIR;
+  const manifestPath = opts.manifestPath || path.join(archiveDir, 'manifest.json');
+  const indexPath = opts.indexPath || path.join(archiveDir, 'index.jsonl');
+  const gzPath = path.join(archiveDir, file.relPath + '.gz');
+  if (fs.existsSync(gzPath)) {
+    return { status: 'skipped' };
+  }
+  const tmpGzPath = gzPath + '.tmp';
+  try { fs.unlinkSync(tmpGzPath); } catch {}
+  const startedAt = Date.now();
+  const { sha256, gzBytes } = await gzipWithHash(file.absPath, tmpGzPath);
+  const ok = await verifyGzip(tmpGzPath, sha256);
+  if (!ok) {
+    try { fs.unlinkSync(tmpGzPath); } catch {}
+    return { status: 'verify_failed', gzPath };
+  }
+  fs.renameSync(tmpGzPath, gzPath);
+  // 先原子更新清单再删源文件，避免中途崩溃丢失恢复线索
+  manifest.push({
+    id: file.id,
+    originalPath: file.absPath,
+    relPath: file.relPath,
+    originalBytes: file.sizeBytes,
+    gzBytes,
+    sha256,
+    mtime: new Date(file.mtimeMs).toISOString(),
+    archivedAt: new Date().toISOString()
+  });
+  writeManifest(manifest, { archiveDir, manifestPath, indexPath });
+  fs.unlinkSync(file.absPath);
+  return { status: 'archived', gzBytes, elapsedMs: Date.now() - startedAt };
 }
 
 function formatMb(bytes) {
@@ -177,34 +212,19 @@ async function apply() {
   const manifest = readManifest();
   let doneBytes = 0;
   for (const file of selected) {
-    const gzPath = path.join(ARCHIVE_DIR, file.relPath + '.gz');
-    if (fs.existsSync(gzPath)) {
+    const res = await archiveSingleFile(file, manifest);
+    if (res.status === 'skipped') {
       console.log(`跳过（归档已存在）${file.relPath}`);
       continue;
     }
-    const startedAt = Date.now();
-    const { sha256, gzBytes } = await gzipWithHash(file.absPath, gzPath);
-    const ok = await verifyGzip(gzPath, sha256);
-    if (!ok) {
-      console.error(`校验失败，保留原文件：${file.relPath}（.gz 留在 ${gzPath}）`);
+    if (res.status === 'verify_failed') {
+      console.error(`校验失败，保留原文件：${file.relPath}`);
       process.exitCode = 1;
       break;
     }
-    fs.unlinkSync(file.absPath);
     doneBytes += file.sizeBytes;
-    manifest.push({
-      id: file.id,
-      originalPath: file.absPath,
-      relPath: file.relPath,
-      originalBytes: file.sizeBytes,
-      gzBytes,
-      sha256,
-      mtime: new Date(file.mtimeMs).toISOString(),
-      archivedAt: new Date().toISOString()
-    });
-    writeManifest(manifest);
     console.log(
-      `✓ ${formatMb(file.sizeBytes)} → ${formatMb(gzBytes)}  ${((Date.now() - startedAt) / 1000).toFixed(1)}s  ${file.relPath}`
+      `✓ ${formatMb(file.sizeBytes)} → ${formatMb(res.gzBytes)}  ${(res.elapsedMs / 1000).toFixed(1)}s  ${file.relPath}`
     );
   }
 
@@ -328,4 +348,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { selectCandidates, listSessionFiles, MIN_BYTES, MAX_IDLE_DAYS };
+module.exports = { selectCandidates, listSessionFiles, archiveSingleFile, MIN_BYTES, MAX_IDLE_DAYS };

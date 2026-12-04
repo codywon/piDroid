@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import java.io.ByteArrayInputStream
 import java.io.File
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -574,6 +575,7 @@ fun buildWidgetHtml(
         <html>
         <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://esm.sh; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';">
         <meta name="viewport" content="$viewport">
         <script>
         (function () {
@@ -1154,7 +1156,7 @@ private fun createWidgetWebView(
     )
     settings.apply {
         javaScriptEnabled = true
-        domStorageEnabled = true
+        domStorageEnabled = false
         useWideViewPort = true
         // 必须为 true：配合 viewport 里的声明宽度，WebView 会把整页缩放到视口宽度。
         // 设为 false 时它按声明宽度布局却**不缩出去**，真机表现就是只看到左边一半。
@@ -1165,6 +1167,7 @@ private fun createWidgetWebView(
         cacheMode = WebSettings.LOAD_NO_CACHE
         allowFileAccess = false
         allowContentAccess = false
+        javaScriptCanOpenWindowsAutomatically = false
         mediaPlaybackRequiresUserGesture = true
     }
     setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -1201,15 +1204,27 @@ private fun createWidgetWebView(
             view: WebView?,
             request: WebResourceRequest?
         ): WebResourceResponse? {
-            val url = request?.url ?: return null
-            val host = url.host?.lowercase() ?: return null
-            if (host !in CDN_HOSTS) return null
-            val name = url.lastPathSegment?.lowercase() ?: return null
-            val asset = LOCAL_LIB_ASSETS[name] ?: return null
+            val url = request?.url ?: return blockedWidgetResponse()
+            val scheme = url.scheme?.lowercase()
+            if (scheme == "data" || scheme == "blob" || scheme == "about") return null
+            if (scheme != "https") return blockedWidgetResponse()
+            val host = url.host?.lowercase() ?: return blockedWidgetResponse()
+            if (host !in CDN_HOSTS) return blockedWidgetResponse()
+            val name = url.lastPathSegment?.lowercase()
+            val asset = name?.let { LOCAL_LIB_ASSETS[it] } ?: return null
             return runCatching {
                 WebResourceResponse("application/javascript", "UTF-8", context.assets.open(asset))
             }.getOrNull()
         }
+
+        private fun blockedWidgetResponse(): WebResourceResponse = WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            403,
+            "Forbidden",
+            emptyMap(),
+            ByteArrayInputStream(ByteArray(0))
+        )
 
         override fun onReceivedError(
             view: WebView?,

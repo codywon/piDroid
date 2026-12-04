@@ -11,12 +11,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pi.app.network.ConnectLinkValidator
 import com.pi.app.ui.theme.LocalAppTheme
 
 /**
@@ -76,13 +78,25 @@ fun ConnectLinkConfirmDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val validated = remember(targetUrl) { ConnectLinkValidator.validate(targetUrl) }
+                if (validated != null) {
+                    Text(
+                        text = "目标主机：${validated.displayAuthority}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = theme.primary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 SelectionContainer {
                     Text(
                         text = targetUrl.take(MAX_URL_CHARS),
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = theme.primary,
+                        color = theme.textPrimary,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )

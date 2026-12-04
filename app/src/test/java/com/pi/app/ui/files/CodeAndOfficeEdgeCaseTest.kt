@@ -1,6 +1,7 @@
 package com.pi.app.ui.files
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -51,6 +52,26 @@ class CodeAndOfficeEdgeCaseTest {
         val preview = OfficeXmlPreview.extract(bytes, "sample.xlsx") as OfficePreview.Sheet
         assertEquals("Sheet1", preview.sheetName)
         assertEquals(listOf(listOf("Hello")), preview.rows)
+    }
+
+    @Test
+    fun `extract rejects zip bomb inside skipped entry and handles long ampersand runs`() {
+        val bigNoise = "0".repeat(OfficeXmlPreview.MAX_TOTAL_BYTES + 1024)
+        val bombBytes = buildZip(
+            "xl/media/bomb.bin" to bigNoise,
+            "xl/workbook.xml" to "<workbook><sheets><sheet name=\"S1\"/></sheets></workbook>"
+        )
+        assertNull(OfficeXmlPreview.extract(bombBytes, "bomb.xlsx"))
+
+        val manyAmp = "&".repeat(20_000) + ";"
+        val workbookXml = "<workbook><sheets><sheet name=\"S1\"/></sheets></workbook>"
+        val sheetXml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>$manyAmp</t></is></c></row></sheetData></worksheet>"
+        val ampBytes = buildZip(
+            "xl/workbook.xml" to workbookXml,
+            "xl/worksheets/sheet1.xml" to sheetXml
+        )
+        val preview = OfficeXmlPreview.extract(ampBytes, "amp.xlsx") as OfficePreview.Sheet
+        assertEquals(listOf(listOf(manyAmp)), preview.rows)
     }
 
     private fun buildZip(vararg entries: Pair<String, String>): ByteArray {

@@ -149,6 +149,10 @@ test('file manage operations get precise deadlines and write-mutation detection'
   assert.deepEqual(parseFileWriteMutation(mkdir), { type: 'mkdir', targetPath: 'D:/work' });
   assert.deepEqual(parseFileWriteMutation(del), { type: 'delete', targetPath: 'D:/work/old-dir' });
   assert.deepEqual(parseFileWriteMutation(move), { type: 'move', targetPath: null });
+  assert.deepEqual(
+    parseFileWriteMutation({ method: 'POST', url: '/api/files/%2Fhome%2Fuser%2Frepo?type=mkdir' }),
+    { type: 'mkdir', targetPath: '/home/user/repo' }
+  );
   assert.equal(parseFileWriteMutation(check), null);
   assert.equal(parseFileWriteMutation({ method: 'GET', url: '/api/files/D%3A/work?type=list' }), null);
 });

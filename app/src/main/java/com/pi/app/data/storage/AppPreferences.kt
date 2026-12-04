@@ -69,11 +69,6 @@ class AppPreferences(context: Context) {
             prefs.edit().putString(KEY_LAST_SELECTED_WORKSPACE_PATH, toStore).apply()
         }
 
-    // 语音播报开关：默认关闭自动播报，支持手动按需点击播报
-    var autoSpeakEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_SPEAK, false)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_SPEAK, value).apply()
-
     // 常驻通知栏保活开关：默认开启，确保连接网关与后台任务期间在系统通知栏常驻保活
     var persistentNotifyEnabled: Boolean
         get() = prefs.getBoolean(KEY_PERSISTENT_NOTIFY, true)
@@ -561,7 +556,6 @@ class AppPreferences(context: Context) {
         private const val KEY_SERVER_URL = "key_server_url"
         private const val KEY_AUTH_TOKEN = "key_auth_token"
         private const val KEY_DEVICE_NAME = "key_device_name"
-        private const val KEY_AUTO_SPEAK = "key_auto_speak"
         private const val KEY_PERSISTENT_NOTIFY = "key_persistent_notify"
         private const val KEY_HAPTICS_ENABLED = "key_haptics_enabled"
         private const val KEY_COMPLETION_SOUND_ENABLED = "key_completion_sound_enabled"

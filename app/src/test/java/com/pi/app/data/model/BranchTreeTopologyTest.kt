@@ -99,4 +99,26 @@ class BranchTreeTopologyTest {
         // leaf2: depth 2, parentLines = [false] (b2 was last of depth 1)
         assertEquals(listOf(false), rows[4].parentLines)
     }
+
+    @Test
+    fun `parseTreeJson ignores JsonNull branchPreview and entry without throwing`() {
+        val jsonStr = """
+            [
+              {
+                "entry": { "id": "root-1", "type": "message", "timestamp": "2026-10-31T08:00:00Z" },
+                "branchPreview": null,
+                "children": [
+                  { "entry": null, "branchPreview": null, "children": [] }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val jsonArr = JsonParser.parseString(jsonStr).asJsonArray
+        val tree = BranchTreeTopology.parseTreeJson(jsonArr)
+        assertEquals(1, tree.size)
+        assertEquals("root-1", tree[0].id)
+        assertEquals("", tree[0].previewText)
+        assertEquals(0, tree[0].children.size)
+    }
 }

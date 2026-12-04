@@ -13,8 +13,10 @@
  *   3. [waitForReadyOrExit] 等自己拉起的子进程时同时盯着 exit，子进程一死就不再空等 25 秒，
  *      交给调用方判断"是不是别的实例已经占了端口"。
  */
+const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const { spawnSync } = require('child_process');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -80,23 +82,88 @@ function isPortListening(port, host = '127.0.0.1', timeoutMs = 600) {
   });
 }
 
-/**
- * 端口上 LISTENING 的进程 PID（netstat 比 Process API 便宜，且这台机器上没有 lsof）。
- * 卡顿取证要靠它拿到「真正的 next 服务」那个 pid：spawn 拿到的是 cmd.exe，
- * 内存和 CPU 都在它孙子那层。
- */
-function portOwnerPid(port) {
-  const { spawnSync } = require('child_process');
-  const result = spawnSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true });
-  if (!result.stdout) return null;
-  const needle = `:${port} `;
-  for (const line of result.stdout.split(/\r?\n/)) {
-    if (!line.includes(needle) || !line.includes('LISTENING')) continue;
-    const parts = line.trim().split(/\s+/);
+function parseNetstatPid(stdout, port) {
+  if (!stdout) return null;
+  const suffix = `:${Number(port)}`;
+  for (const rawLine of String(stdout).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 5) continue;
+    if (parts[0].toUpperCase() !== 'TCP') continue;
+    if (parts[3].toUpperCase() !== 'LISTENING') continue;
+    if (!parts[1].endsWith(suffix)) continue;
     const pid = Number(parts[parts.length - 1]);
     if (Number.isInteger(pid) && pid > 0) return pid;
   }
   return null;
+}
+
+function parsePosixPortPid(lsofOut, ssOut) {
+  if (lsofOut) {
+    const pid = Number(String(lsofOut).trim().split(/\s+/)[0]);
+    if (Number.isInteger(pid) && pid > 0) return pid;
+  }
+  if (ssOut) {
+    const m = String(ssOut).match(/pid=(\d+)/);
+    if (m) {
+      const pid = Number(m[1]);
+      if (Number.isInteger(pid) && pid > 0) return pid;
+    }
+  }
+  return null;
+}
+
+/**
+ * 端口上 LISTENING 的进程 PID（Windows 用 netstat -ano 兼容 IPv4 与 IPv6 [::]:port；POSIX 用 lsof/ss）。
+ */
+function portOwnerPid(port) {
+  const portNum = Number(port);
+  if (!Number.isInteger(portNum) || portNum <= 0) return null;
+  if (process.platform === 'win32') {
+    const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true });
+    return parseNetstatPid(r.stdout, portNum);
+  }
+  const lsof = spawnSync('lsof', ['-nP', `-iTCP:${portNum}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' });
+  const fromLsof = !lsof.error ? parsePosixPortPid(lsof.stdout, '') : null;
+  if (fromLsof) return fromLsof;
+  const ss = spawnSync('ss', ['-tlnp', `sport = :${portNum}`], { encoding: 'utf8' });
+  return !ss.error ? parsePosixPortPid('', ss.stdout) : null;
+}
+
+/** 递归清理子进程树（Windows 走 taskkill /T /F；POSIX 优先杀进程组，失败回退单 PID）。 */
+function killProcessTree(pid, { log } = {}) {
+  const pidNum = Number(pid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return;
+  if (process.platform === 'win32') {
+    const r = spawnSync('taskkill', ['/PID', String(pidNum), '/T', '/F'], { encoding: 'utf8', windowsHide: true });
+    if (typeof log === 'function') {
+      if (r.error) {
+        log(`kill tree pid=${pidNum} spawn error: ${r.error.message}`);
+      } else if (r.status !== 0) {
+        const detail = `${r.stderr || ''}${r.stdout || ''}`.trim();
+        if (detail) log(`kill tree pid=${pidNum} exited=${r.status}: ${detail}`);
+      }
+    }
+  } else {
+    try {
+      process.kill(-pidNum, 'SIGTERM');
+    } catch {
+      try { process.kill(pidNum, 'SIGTERM'); } catch {}
+    }
+  }
+}
+
+/** 单日志文件超限时轮转为 `.1`（保留一份历史，避免长期运行吃满磁盘）。 */
+function rotateFileIfOversized(filePath, maxBytes = 5 * 1024 * 1024) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size > maxBytes) {
+      fs.renameSync(filePath, `${filePath}.1`);
+    }
+  } catch {
+    /* ENOENT 或被外部占用时跳过，不影响主流程 */
+  }
 }
 
 /**
@@ -181,7 +248,11 @@ async function waitForReadyOrExit(url, child, options = {}) {
 module.exports = {
   checkUrlAlive,
   isPortListening,
+  parseNetstatPid,
+  parsePosixPortPid,
   portOwnerPid,
+  killProcessTree,
+  rotateFileIfOversized,
   probeWithRetry,
   waitForReady,
   waitForReadyOrExit,

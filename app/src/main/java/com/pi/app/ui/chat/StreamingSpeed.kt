@@ -61,7 +61,7 @@ import java.util.Locale
  * 涨了才结算；窗口过短不结算（防假峰值），过长（停顿）则重新起算。
  * 视觉、配色、阈值、显示时机、token 估算法与 pi-web 保持一致。
  */
-private object TokenEstimate {
+internal object TokenEstimate {
     /** pi-web 的宽字符正则：[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{2fa1f}\uac00-\ud7af] */
     private fun isWide(cp: Int): Boolean =
         cp in 0x3000..0x30FF ||   // CJK 标点 + 平假名 + 片假名
@@ -90,7 +90,7 @@ private object TokenEstimate {
  * 对应 pi-web 的 `function cached(e,t){ if(!t.startsWith(e.text)) return sf(t); … }`，
  * 包含「切在代理对中间要先退回 1/4」的保护，否则 emoji 会被重复计一次。
  */
-private class IncrementalTokenCounter {
+internal class IncrementalTokenCounter {
     private var text: String = ""
     private var tokens: Double = 0.0
 
@@ -185,12 +185,12 @@ private fun tpsBackground(v: Double): Color = when {
 /** 对应底色上对比度更高的前景色 */
 private fun tpsForeground(v: Double): Color = Color(ArgbContrast.bestOn(tpsBackground(v).toArgb()))
 
-/** 参与估算的正文：对齐 pi-web 的 text + thinking + toolCall(rawInput)，不含工具结果 output */
-private fun ChatItem.streamingMetricText(): String {
+/** 参与估算的正文：先 thinking 后 content，确保推理模型流式输出正文时保持前缀稳定 */
+internal fun ChatItem.streamingMetricText(): String {
     if (thinking.isNullOrEmpty() && toolCall == null) return content
     return buildString(content.length + (thinking?.length ?: 0) + 32) {
-        append(content)
         if (!thinking.isNullOrEmpty()) append(thinking)
+        append(content)
         toolCall?.let { tc ->
             append(tc.preview ?: "")
             append(tc.command ?: "")

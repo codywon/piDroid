@@ -125,3 +125,12 @@ test("invalidatePath with null clears all cached entries (cross-folder move)", a
   assert.equal((await cache.get("D:\\work\\repo-a")).source, "miss");
   assert.equal((await cache.get("D:\\work\\repo-b")).source, "miss");
 });
+
+test("deduplicates slash and trailing-separator cwd variants", async () => {
+  const { cache, calls } = makeCache();
+  const a = await cache.get("D:\\work\\repo-a/");
+  const b = await cache.get("D:/work/repo-a");
+  assert.equal(a.source, "miss");
+  assert.equal(b.source, "fresh");
+  assert.equal(calls.length, 1);
+});

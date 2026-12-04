@@ -353,6 +353,7 @@ function launch() {
       if (frpState.stopping) return;
       launch();
     }, delay);
+    if (typeof frpState.timer.unref === 'function') frpState.timer.unref();
   });
 
   return true;

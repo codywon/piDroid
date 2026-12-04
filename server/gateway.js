@@ -10,6 +10,8 @@ const { spawn } = require('child_process');
 const frpClient = require('./frp-client');
 const { summarize } = require('./latency-stats');
 const { UpstreamCache } = require('./upstream-cache');
+const { redactUrl } = require('./crash-forensics');
+const { killProcessTree, rotateFileIfOversized } = require('./startup-probe');
 
 const PORT = parseInt(process.env.GATEWAY_PORT || '4100', 10);
 // pi-web 官方默认端口为 30141 (取自 π ≈ 3.141)
@@ -42,23 +44,6 @@ function isSafeTunnelName(value) {
  */
 const tunnelState = { child: null, timer: null, attempt: 0, stopping: false };
 
-function killChildTree(child) {
-  if (!child || !child.pid) return;
-  if (process.platform === 'win32') {
-    try {
-      require('child_process').execSync(`taskkill /PID ${child.pid} /T /F >nul 2>&1`, { windowsHide: true });
-      return;
-    } catch {
-      /* 进程可能已退出，继续兜底 */
-    }
-  }
-  try {
-    child.kill();
-  } catch {
-    /* 已经退出 */
-  }
-}
-
 /** 主动停止命名隧道（重连不再发生），供 launcher 退出时调用。 */
 function stopTunnel() {
   tunnelState.stopping = true;
@@ -69,7 +54,9 @@ function stopTunnel() {
   }
   const child = tunnelState.child;
   tunnelState.child = null;
-  killChildTree(child);
+  if (child && child.pid) {
+    killProcessTree(child.pid);
+  }
 }
 
 function isSafeHostname(value) {
@@ -340,19 +327,25 @@ function checkServerAlive(targetUrl, timeout = 1000) {
 }
 
 const app = express();
+app.disable('x-powered-by');
 
 // 3. 安全鉴权中间件
-// 允许把 token 放在查询串里的路径：只有 SSE 事件流。浏览器 EventSource 无法
+// 允许把 token 放在查询串里的路径：只有 GET SSE 事件流。浏览器 EventSource 无法
 // 设置请求头，是唯一确实需要它的场景。其余请求一律要求 Authorization 头，
 // 以免 token 落进反向代理 / CDN / Cloudflare Tunnel 的访问日志。
 const QUERY_TOKEN_PATH_PATTERN = /\/events$/;
 
 // 401 诊断日志：只记录长度和 UA，不打印 token 本身。
-// 节流只作用于「压根没带 token」的请求 —— 公网扫描器一天能刷出几十万条，不节流会把日志写爆；
-// 而**带了 token 却不匹配**只可能来自自己的客户端（App / 试连脚本），那种记录一条都不能丢：
-// 全局节流会让「扫描器刷屏 + 轮换 Token 后 App 疯狂 401」同时发生时，恰好把最要紧的那几条挤掉。
+// 对 missing 按 3s 全局节流，对伪造/错误 token 按指纹（5s）与全局分钟上限节流，避免刷爆磁盘。
 let lastAuthFailureLogAt = 0;
 const MISSING_TOKEN_LOG_INTERVAL_MS = 3000;
+const PRESENT_TOKEN_FP_INTERVAL_MS = 5000;
+const AUTH_FAIL_GLOBAL_MAX_PER_MIN = 30;
+const AUTH_FAIL_FP_CACHE_MAX = 256;
+const presentAuthFailByFp = new Map();
+let authFailWindowStart = 0;
+let authFailWindowCount = 0;
+let authLogQueue = Promise.resolve();
 const LOG_DIR = path.join(__dirname, 'logs');
 const AUTH_FAIL_LOG = path.join(LOG_DIR, 'auth-fail.log');
 
@@ -360,54 +353,93 @@ function tokenFingerprint(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 8);
 }
 
+/** 从 URL 查询串里剥掉 token 参数，避免鉴权通过后继续泄露到上游 pi-web 或日志中。 */
+function stripTokenQuery(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.includes('token=')) return rawUrl;
+  const qIndex = rawUrl.indexOf('?');
+  if (qIndex < 0) return rawUrl;
+  const pathname = rawUrl.slice(0, qIndex);
+  const params = new URLSearchParams(rawUrl.slice(qIndex + 1));
+  if (!params.has('token')) return rawUrl;
+  params.delete('token');
+  const qs = params.toString();
+  return qs ? `${pathname}?${qs}` : pathname;
+}
+
 const AUTH_TOKEN_FP = tokenFingerprint(AUTH_TOKEN);
 function logAuthFailure(req, token) {
-  const provided = typeof token === 'string' && token.length > 0
-    ? `present(len=${token.length})`
-    : 'missing';
-  if (provided === 'missing') {
-    const now = Date.now();
+  const hasToken = typeof token === 'string' && token.length > 0;
+  const provided = hasToken ? `present(len=${token.length})` : 'missing';
+  const now = Date.now();
+  const fp = hasToken ? tokenFingerprint(token) : 'none';
+
+  if (!hasToken) {
     if (now - lastAuthFailureLogAt < MISSING_TOKEN_LOG_INTERVAL_MS) return;
     lastAuthFailureLogAt = now;
+  } else {
+    const lastFpAt = presentAuthFailByFp.get(fp) || 0;
+    if (now - lastFpAt < PRESENT_TOKEN_FP_INTERVAL_MS) return;
+    if (presentAuthFailByFp.size >= AUTH_FAIL_FP_CACHE_MAX) {
+      const oldestKey = presentAuthFailByFp.keys().next().value;
+      if (oldestKey !== undefined) presentAuthFailByFp.delete(oldestKey);
+    }
+    presentAuthFailByFp.set(fp, now);
+
+    if (now - authFailWindowStart >= 60_000) {
+      authFailWindowStart = now;
+      authFailWindowCount = 0;
+    }
+    if (authFailWindowCount >= AUTH_FAIL_GLOBAL_MAX_PER_MIN) return;
+    authFailWindowCount += 1;
   }
-  const ua = (req.headers['user-agent'] || 'n/a').toString().slice(0, 48);
-  const pathOnly = (req.path || '/').split('?')[0];
+
+  const ua = (req.headers['user-agent'] || 'n/a').toString().replace(/[\r\n]+/g, ' ').slice(0, 48);
+  const pathOnly = (req.path || '/').split('?')[0].replace(/[\r\n]+/g, ' ');
   console.warn(`[auth] 401 ${req.method} ${pathOnly} token=${provided} ua=${ua}`);
 
-  // 同时落盘，便于事后比对“客户端到底发了哪个 Token”（只存不可逆指纹，不存原值）
-  try {
-    fs.mkdirSync(LOG_DIR, { recursive: true });
-    const line = [
-      new Date().toISOString(),
-      req.method,
-      pathOnly,
-      provided,
-      `fp=${typeof token === 'string' && token.length ? tokenFingerprint(token) : 'none'}`,
-      `expected=${AUTH_TOKEN_FP}`,
-      `ip=${req.ip || (req.socket && req.socket.remoteAddress) || '?'}`,
-      `ua=${ua}`
-    ].join(' | ');
-    if (fs.existsSync(AUTH_FAIL_LOG) && fs.statSync(AUTH_FAIL_LOG).size > 512 * 1024) {
-      fs.renameSync(AUTH_FAIL_LOG, AUTH_FAIL_LOG + '.1');
+  const line = [
+    new Date().toISOString(),
+    String(req.method || 'GET').replace(/[\r\n]+/g, ' '),
+    pathOnly,
+    provided,
+    `fp=${fp}`,
+    `expected=${AUTH_TOKEN_FP}`,
+    `ip=${req.ip || (req.socket && req.socket.remoteAddress) || '?'}`,
+    `ua=${ua}`
+  ].join(' | ');
+
+  // 异步排队落盘，防止 401 泛洪阻塞主事件循环
+  authLogQueue = authLogQueue.then(async () => {
+    try {
+      await fs.promises.mkdir(LOG_DIR, { recursive: true });
+      try {
+        const st = await fs.promises.stat(AUTH_FAIL_LOG);
+        if (st.size > 512 * 1024) {
+          await fs.promises.rename(AUTH_FAIL_LOG, AUTH_FAIL_LOG + '.1');
+        }
+      } catch {}
+      await fs.promises.appendFile(AUTH_FAIL_LOG, line + '\n');
+    } catch {
+      /* 日志写失败不影响鉴权结果 */
     }
-    fs.appendFileSync(AUTH_FAIL_LOG, line + '\n');
-  } catch (e) {
-    // 日志写失败不影响鉴权结果
-  }
+  });
 }
 
 function authMiddleware(req, res, next) {
   let token = null;
+  let usedQueryToken = false;
 
   const authHeader = req.headers['authorization'];
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7).trim();
+  const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+  if (bearerMatch) {
+    token = bearerMatch[1].trim();
   }
 
-  if (!token && req.query && typeof req.query.token === 'string') {
+  if (!token && String(req.method || '').toUpperCase() === 'GET' && req.query && typeof req.query.token === 'string') {
     const reqPath = req.path || req.url || '';
     if (QUERY_TOKEN_PATH_PATTERN.test(reqPath)) {
       token = req.query.token;
+      usedQueryToken = true;
     }
   }
 
@@ -428,6 +460,13 @@ function authMiddleware(req, res, next) {
         error: 'Unauthorized',
         message: 'Invalid or missing authentication token.'
       });
+  }
+
+  if (usedQueryToken) {
+    req.url = stripTokenQuery(req.url);
+    if (typeof req.originalUrl === 'string') {
+      req.originalUrl = stripTokenQuery(req.originalUrl);
+    }
   }
 
   next();
@@ -697,6 +736,21 @@ const MEDIA_MIME_BY_EXT = {
  *
  * @returns {{ path: string, contentType: string } | null}
  */
+const DISALLOWED_MEDIA_ROOTS = new Set([
+  'c:\\users', 'c:\\windows', 'c:\\program files', 'c:\\program files (x86)', 'c:\\programdata',
+  '/etc', '/usr', '/var', '/home', '/users', '/root', '/tmp', '/system', '/library', '/proc', '/sys', '/dev'
+]);
+
+function isDisallowedMediaRoot(rootPath, platform = process.platform) {
+  if (!rootPath || path.dirname(rootPath) === rootPath) return true;
+  const norm = platform === 'win32'
+    ? rootPath.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+    : (platform === 'darwin'
+      ? rootPath.replace(/\/+$/, '').toLowerCase()
+      : rootPath.replace(/\/+$/, ''));
+  return DISALLOWED_MEDIA_ROOTS.has(norm);
+}
+
 function resolveMediaReadPath(rawPath, rawCwd) {
   if (typeof rawPath !== 'string') return null;
   const trimmed = rawPath.trim();
@@ -723,8 +777,13 @@ function resolveMediaReadPath(rawPath, rawCwd) {
   let root;
   if (cwd) {
     root = realPathLoose(resolveHomePath(cwd));
-    // 禁止把文件系统根目录（如 C:\ 或 /）当成工作区根目录，防止全盘读取
-    if (path.dirname(root) === root) return null;
+    // 禁止把盘符根或系统/用户总目录当成工作区根目录，防止全盘读取
+    if (isDisallowedMediaRoot(root)) return null;
+    try {
+      if (!fs.statSync(root).isDirectory()) return null;
+    } catch {
+      return null;
+    }
   } else {
     root = realPathLoose(os.homedir());
   }
@@ -803,13 +862,15 @@ function autoHealLocalModelsJson(modelsJsonPath = path.join(os.homedir(), '.pi',
   }
 }
 
+const SKILL_MAX_BYTES = 5 * 1024 * 1024;
 app.get('/api/skills/content', authMiddleware, (req, res, next) => {
-  try {
-    const rawPath = (req.query.filePath || req.query.path || '').toString().trim();
-    const rawBaseDir = (req.query.baseDir || '').toString().trim();
-    const skillName = (req.query.name || req.query.skill || req.query.skillName || '').toString().trim();
-    const rawCwd = (req.query.cwd || '').toString().trim();
+  const rawPath = (req.query.filePath || req.query.path || '').toString().trim();
+  const rawBaseDir = (req.query.baseDir || '').toString().trim();
+  const skillName = (req.query.name || req.query.skill || req.query.skillName || '').toString().trim();
+  const rawCwd = (req.query.cwd || '').toString().trim();
+  const hadExplicitTarget = Boolean(rawPath || rawBaseDir || skillName);
 
+  try {
     const candidates = [];
     // 每个候选都先过路径守卫：技能名里带 `../`、或 filePath 指向技能库之外的文件都会被丢弃。
     const pushCandidate = (candidate) => {
@@ -828,8 +889,17 @@ app.get('/api/skills/content', authMiddleware, (req, res, next) => {
       }
     }
 
+    if (hadExplicitTarget && candidates.length === 0) {
+      return res.status(403).json({ error: 'path outside allowed skill roots' });
+    }
+
     for (const candidate of candidates) {
-      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      if (candidate && fs.existsSync(candidate)) {
+        const st = fs.statSync(candidate);
+        if (!st.isFile()) continue;
+        if (st.size > SKILL_MAX_BYTES) {
+          return res.status(413).json({ error: 'skill document exceeds size limit' });
+        }
         const content = fs.readFileSync(candidate, 'utf8');
         return res.json({ content, filePath: candidate });
       }
@@ -875,10 +945,13 @@ app.put('/api/skills/content', authMiddleware, express.json({ limit: '5mb' }), (
 
 app.post('/api/cwd/browse', authMiddleware, express.json(), (req, res, next) => {
   try {
-    const body = req.body || {};
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (body.name !== undefined && typeof body.name !== 'string') {
+      return res.status(400).json({ error: 'Invalid name: must be a string' });
+    }
     const targetFull = resolveHomePath(body.fullPath || body.cwd || '');
     const parentDir = resolveHomePath(body.path || body.dir || '');
-    const childName = (body.name || '').trim();
+    const childName = typeof body.name === 'string' ? body.name.trim() : '';
     // 该接口的用途是「在 PC 上新建工作区目录」，用户本来就能选任意盘符，所以不能拿
     // 主目录当白名单；但必须堵住两件事：相对路径被解析到网关自己的目录、以及
     // 子目录名里夹 `..\` 把目录建到别处。因此只接受绝对路径 / `~` 开头，子目录名必须是单段。
@@ -894,11 +967,12 @@ app.post('/api/cwd/browse', authMiddleware, express.json(), (req, res, next) => 
     }
     const finalDir = targetFull || (parentDir && childName ? path.join(parentDir, childName) : parentDir);
     if (finalDir) {
-      fs.mkdirSync(finalDir, { recursive: true });
-      return res.json({ ok: true, path: finalDir, cwd: finalDir });
+      const normalizedDir = path.resolve(finalDir);
+      fs.mkdirSync(normalizedDir, { recursive: true });
+      return res.json({ ok: true, path: normalizedDir, cwd: normalizedDir });
     }
   } catch (e) {
-    // 继续交由下游处理
+    return res.status(400).json({ error: 'Invalid directory request' });
   }
   next();
 });
@@ -906,18 +980,50 @@ app.post('/api/cwd/browse', authMiddleware, express.json(), (req, res, next) => 
 // 3.55 App 崩溃上报：写到 logs/crash-*.log，供开发侧排查「闪退」。
 // 只收纯文本堆栈（限制长度），文件名由服务端生成，不让客户端参与路径构造。
 const CRASH_MAX_BYTES = 200 * 1024;
+const CRASH_MAX_FILES = 20;
+const CRASH_RATE_WINDOW_MS = 60_000;
+const CRASH_RATE_MAX = 10;
+let crashWindowStart = 0;
+let crashWindowCount = 0;
+
+function pruneOldCrashLogs() {
+  try {
+    const crashFiles = fs.readdirSync(LOG_DIR)
+      .filter((name) => /^crash-.*\.log$/i.test(name))
+      .map((name) => {
+        const full = path.join(LOG_DIR, name);
+        return { full, mtimeMs: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of crashFiles.slice(CRASH_MAX_FILES)) {
+      try { fs.unlinkSync(old.full); } catch {}
+    }
+  } catch {}
+}
+
 app.post(
   '/api/mobile/crash',
   authMiddleware,
   express.text({ type: '*/*', limit: CRASH_MAX_BYTES }),
   (req, res) => {
+    const now = Date.now();
+    if (now - crashWindowStart >= CRASH_RATE_WINDOW_MS) {
+      crashWindowStart = now;
+      crashWindowCount = 0;
+    }
+    if (crashWindowCount >= CRASH_RATE_MAX) {
+      return res.status(429).json({ error: 'too many crash reports' });
+    }
+    crashWindowCount += 1;
     try {
       const body = typeof req.body === 'string' ? req.body : '';
       if (!body.trim()) return res.status(400).json({ error: 'empty crash report' });
       fs.mkdirSync(LOG_DIR, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const file = path.join(LOG_DIR, `crash-${stamp}.log`);
+      const suffix = crypto.randomBytes(2).toString('hex');
+      const file = path.join(LOG_DIR, `crash-${stamp}-${suffix}.log`);
       fs.writeFileSync(file, body.slice(0, CRASH_MAX_BYTES), 'utf8');
+      pruneOldCrashLogs();
       console.warn(`[crash] App 崩溃日志已保存: ${file}`);
       return res.json({ ok: true, file: path.basename(file) });
     } catch (e) {
@@ -940,6 +1046,10 @@ app.get('/api/files/raw', authMiddleware, (req, res, next) => {
       return res.status(403).json({ error: 'path outside the allowed workspace' });
     }
     res.setHeader('Content-Type', media.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (media.contentType === 'image/svg+xml') {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     res.setHeader('Cache-Control', 'private, max-age=300');
     return res.sendFile(media.path);
   } catch (e) {
@@ -998,7 +1108,7 @@ function guardEventStreamIdle(proxyRes, req, res, idleMs = SSE_IDLE_TIMEOUT_MS, 
   const backpressureBytes = options.backpressureBytes ?? SSE_BACKPRESSURE_BYTES;
   const backpressureMs = options.backpressureMs ?? SSE_BACKPRESSURE_MS;
   const pollMs = options.pollMs ?? SSE_BACKPRESSURE_POLL_MS;
-  const label = `${(req && req.method) || 'GET'} ${(req && (req.originalUrl || req.url)) || ''}`;
+  const label = redactUrl(`${(req && req.method) || 'GET'} ${(req && (req.originalUrl || req.url)) || ''}`);
   let timer = null;
   let poller = null;
   let slowSince = 0;
@@ -1098,10 +1208,11 @@ function recordUpstreamLatency(ms) {
  * 两种因修法完全不同，所以这一行比另外十个统计量都值钱。
  */
 function recordSlowUpstream(ms, req) {
-  const url = String((req && req.url) || '').slice(0, 120);
+  const url = redactUrl(String((req && req.url) || '').slice(0, 120));
   const line = `[${new Date().toISOString()}] slow ${ms}ms ${req && req.method} ${url}`;
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
+    rotateFileIfOversized(UPSTREAM_LATENCY_LOG);
     fs.appendFileSync(UPSTREAM_LATENCY_LOG, line + '\n');
   } catch {
     /* 日志写不进去不该拖垮网关 */
@@ -1115,6 +1226,7 @@ function flushUpstreamLatency() {
   const line = `[${new Date().toISOString()}] count=${summary.count} p50=${summary.p50} p95=${summary.p95} p99=${summary.p99} max=${summary.max} slow=${summary.slow}`;
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
+    rotateFileIfOversized(UPSTREAM_LATENCY_LOG);
     fs.appendFileSync(UPSTREAM_LATENCY_LOG, line + '\n');
   } catch {
     /* 日志写不进去不该拖垮网关 */
@@ -1138,7 +1250,7 @@ function clearUpstreamDeadline(req) {
 function armUpstreamDeadline(proxyReq, req, res, deadlineMs = UPSTREAM_TTFB_DEADLINE_MS) {
   return setTimeout(() => {
     if (res.headersSent || res.writableEnded || res.destroyed) return;
-    console.warn(`[Gateway] 上游 ${deadlineMs / 1000}s 未返回响应头，主动放弃 ${req.method} ${req.url}`);
+    console.warn(`[Gateway] 上游 ${deadlineMs / 1000}s 未返回响应头，主动放弃 ${req.method} ${redactUrl(req.url)}`);
     if (req) req.__deadlineAborted = true;
     try {
       proxyReq.destroy();
@@ -1201,12 +1313,15 @@ function parseFileWriteMutation(req) {
   }
   const rest = pathname.slice('/api/files/'.length);
   try {
-    const decoded = rest
+    const joined = rest
       .split('/')
       .filter(Boolean)
       .map((seg) => decodeURIComponent(seg))
       .join('/');
-    return { type, targetPath: decoded || null };
+    if (!joined) return { type, targetPath: null };
+    const isPosixAbs = (rest.startsWith('/') || /^%2f/i.test(rest)) && !/^[A-Za-z]:/.test(joined);
+    const decoded = isPosixAbs && !joined.startsWith('/') ? `/${joined}` : joined;
+    return { type, targetPath: decoded };
   } catch {
     return { type, targetPath: null };
   }
@@ -1299,19 +1414,29 @@ const proxy = createProxyMiddleware({
 //   /api/file-index  cwd=D:\myscript        → **29s**（返回 272KB），直接把探针打到判死
 // 期间 pi-web 整个不应答（CPU 却只有 0~6%，时间花在 lstat/open/read 的元数据等待上）。
 // 网关按 cwd 缓存 + 过期先返旧值、后台单飞刷新，把阻塞从「每次轮询」降到「每 TTL 最多一次」。
+const UPSTREAM_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 function fetchUpstreamJson(routePath, cwd) {
   return new Promise((resolve, reject) => {
     const target = new URL(`${routePath}?cwd=${encodeURIComponent(cwd)}`, TARGET);
     // file-index 单次要 29s，给 60s 才够；git/status 最长 4.8s，同用一个上限不碍事。
-    const req = http.get(target, { timeout: 60000 }, (res) => {
+    const req = http.get(target, { timeout: 60000, agent: proxyAgent }, (res) => {
       const chunks = [];
+      let totalBytes = 0;
       let settled = false;
       const fail = (err) => {
         if (settled) return;
         settled = true;
         reject(err);
       };
-      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > UPSTREAM_CACHE_MAX_BYTES) {
+          req.destroy(new Error('upstream cached response too large'));
+          fail(new Error('upstream cached response too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
       res.on('error', fail);
       res.on('aborted', () => fail(new Error('upstream response aborted')));
       res.on('close', () => {
@@ -1371,10 +1496,21 @@ for (const route of CACHED_ROUTES) {
 
 app.use('/', authMiddleware, proxy);
 
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  const rawStatus = typeof err.status === 'number' ? err.status : err.statusCode;
+  const status = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  const message = status >= 500
+    ? 'Internal Server Error'
+    : (status === 413 ? 'Payload Too Large' : 'Bad Request');
+  res.status(status).json({ error: message });
+});
+
 function printBannerAndQr(connectHost, isPiWebRunning, listenPort = PORT) {
   const localIp = getLocalIp();
   const hostName = os.hostname();
-  const connectUri = `pidroid://connect?url=${encodeURIComponent(connectHost)}&token=${AUTH_TOKEN}&name=${encodeURIComponent(hostName)}`;
+  const isInteractiveTty = Boolean(process.stdout && process.stdout.isTTY);
 
   console.log('\n======================================================');
   console.log('       🛡️  piDroid 安全网关   ');
@@ -1391,6 +1527,13 @@ function printBannerAndQr(connectHost, isPiWebRunning, listenPort = PORT) {
   } else {
     console.log(`[目标 pi-web] ${TARGET}  ⚠️ (未检测到运行，请确认已运行 pi-web)`);
   }
+  if (!isInteractiveTty) {
+    console.log(`[访问密钥 Token] fp=${AUTH_TOKEN_FP} (非交互终端已省略明文，请运行 show-pairing.cmd 查看)`);
+    console.log('======================================================\n');
+    return;
+  }
+
+  const connectUri = `pidroid://connect?url=${encodeURIComponent(connectHost)}&token=${AUTH_TOKEN}&name=${encodeURIComponent(hostName)}`;
   console.log(`[访问密钥 Token] ${AUTH_TOKEN}`);
   console.log('------------------------------------------------------');
   console.log('📱 请用手机 App 打开【扫码配对】，对准下方二维码扫码：\n');
@@ -1462,6 +1605,7 @@ async function start(options = {}) {
       }
 
       if (isTunnelEnabled && stable.tunnel) {
+        stopTunnel();
         // 取出到局部常量：下面的事件回调里不必再写「stable.tunnel.」这层可空路径。
         const stableTunnel = stable.tunnel;
         // 固定域名隧道：地址由 Cloudflare 配置决定，无需再监听输出解析临时域名
@@ -1484,7 +1628,7 @@ async function start(options = {}) {
               const line = raw.replace(/\s+$/, '');
               if (!line.trim()) continue;
               if (/canceled by remote with error code 0/.test(line)) continue;
-              const safe = line.replace(/([?&]token=)[^&\s]+/gi, '$1***');
+              const safe = redactUrl(line);
               out.write(`    [tunnel] ${safe}\n`);
             }
           });
@@ -1512,8 +1656,8 @@ async function start(options = {}) {
             // 只能给一个位置参数（隧道名）；额外 flag 写在名字后面会被拒：
             // “accepts only one argument, the ID or name of the tunnel to run”。
             ['tunnel', 'run', stableTunnel.name],
-            // cloudflared 走 shell 启动（cmd.exe），且它会反复重连：不隐藏就每次都闪一个黑窗。
-            { shell: true, windowsHide: true }
+            // cloudflared 在 Windows 走 shell 启动（cmd.exe）以便查找 .cmd，POSIX 直接执行二进制避免留孤儿进程。
+            { shell: process.platform === 'win32', windowsHide: true }
           );
           pipeTunnelLogs(child.stdout, process.stdout);
           pipeTunnelLogs(child.stderr, process.stderr);
@@ -1557,6 +1701,7 @@ async function start(options = {}) {
           target: TARGET
         });
       } else if (isTunnelEnabled) {
+        stopTunnel();
         console.log('\n⏳ 正在自动启动 Cloudflare Quick Tunnel 获取公网外网域名，请稍候...');
         tunnelState.stopping = false;
         tunnelState.attempt = 0;
@@ -1672,11 +1817,14 @@ async function start(options = {}) {
     server.on('upgrade', (req, socket, head) => {
       socket.on('error', () => {});
       const authHeader = req.headers['authorization'] || '';
-      let token = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+      const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+      let token = bearerMatch ? bearerMatch[1].trim() : null;
+      let usedQueryToken = false;
       if (!token && typeof req.url === 'string') {
         const queryIndex = req.url.indexOf('?');
         if (queryIndex !== -1) {
           token = new URLSearchParams(req.url.slice(queryIndex + 1)).get('token');
+          if (token) usedQueryToken = true;
         }
       }
       if (!safeTokenEquals(token, AUTH_TOKEN)) {
@@ -1686,6 +1834,9 @@ async function start(options = {}) {
           'Connection: close\r\n\r\n'
         );
         return;
+      }
+      if (usedQueryToken && typeof req.url === 'string') {
+        req.url = stripTokenQuery(req.url);
       }
       if (typeof proxy.upgrade === 'function') {
         proxy.upgrade(req, socket, head);
@@ -1743,6 +1894,7 @@ module.exports = {
   skillRoots,
   resolveSkillDocument,
   resolveMediaReadPath,
+  isDisallowedMediaRoot,
   // 公网通道选择与 frp 守护
   resolveTunnelMode,
   stopFrp: frpClient.stopFrp,
@@ -1760,5 +1912,8 @@ module.exports = {
   UPLOAD_TTFB_DEADLINE_MS,
   resolveUpstreamDeadlineMs,
   parseFileWriteMutation,
-  armUpstreamDeadline
+  armUpstreamDeadline,
+  stripTokenQuery,
+  authMiddleware,
+  logAuthFailure
 };

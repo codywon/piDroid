@@ -15,6 +15,8 @@ class KeepAliveManager(private val context: Context) {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var lastWakeLockRenewAt: Long = 0L
 
     /**
      * 检查是否已经获得“忽略电池优化”权限 (类似 Termius / MQTT 助手)
@@ -67,12 +69,18 @@ class KeepAliveManager(private val context: Context) {
         }
         // 每次触发都调用 acquire(timeoutMs) 续期，避免长任务超过单次 15 分钟上限后被提前释放
         wakeLock?.acquire(timeoutMs)
+        lastWakeLockRenewAt = System.currentTimeMillis()
         Log.d("KeepAliveManager", "WakeLock acquired/renewed for long-running task (${timeoutMs}ms)")
 
         if (wifiLock == null) {
-            @Suppress("DEPRECATION")
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
             wifiLock = wifiManager.createWifiLock(
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                wifiMode,
                 "piDroid:WifiKeepAliveLock"
             ).apply {
                 setReferenceCounted(false)
@@ -84,11 +92,21 @@ class KeepAliveManager(private val context: Context) {
         }
     }
 
+    /** 长任务运行期间按需续期 WakeLock，防止超过 15 分钟单次上限后锁屏断流。 */
+    @Synchronized
+    fun renewWakeLockIfNeeded(minIntervalMs: Long = 10 * 60 * 1000L, timeoutMs: Long = 15 * 60 * 1000L) {
+        val now = System.currentTimeMillis()
+        if (lastWakeLockRenewAt == 0L || now - lastWakeLockRenewAt >= minIntervalMs) {
+            acquireWakeLock(timeoutMs)
+        }
+    }
+
     /**
      * 任务完成时释放锁，避免无意义的电量消耗
      */
     @Synchronized
     fun releaseWakeLock() {
+        lastWakeLockRenewAt = 0L
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()

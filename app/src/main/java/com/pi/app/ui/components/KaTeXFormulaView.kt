@@ -18,9 +18,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
+import java.io.ByteArrayInputStream
 
 /**
  * KaTeX 公式视图：把一条 LaTeX 交给内置的 KaTeX（`assets/libs/katex/`）真排版。
@@ -74,7 +75,9 @@ internal fun KaTeXFormulaView(
         // 才该重置，旋屏（widthDp 参与）也要重算一次缩放，否则横向被裁。
         val renderKey = "$stableLatex|$colorHex|$fontSizeDp|$displayMode|$widthDp"
         // 尺寸未知（0f）= 正在排版，此时叠一层原生近似版顶着，避免卡片高度跳一下就空。
-        var heightDp by remember(renderKey) { mutableStateOf(0f) }
+        // 复用同一个 WebView，不把 renderKey 套在 key(...) 上，防止流式每 140ms 销毁重建 Chromium 实例；
+        // failed 绑定到 renderKey，使公式补全或尺寸变化后自动退出降级视图。
+        var heightDp by remember { mutableStateOf(0f) }
         var failed by remember(renderKey) { mutableStateOf(false) }
 
         val html = remember(renderKey) {
@@ -86,6 +89,14 @@ internal fun KaTeXFormulaView(
             ) + "\n<!--viewport:$widthDp-->"
         }
 
+        val currentOnMeasured = rememberUpdatedState { measured: Float ->
+            if (measured > 0f) {
+                heightDp = measured
+                failed = false
+            }
+        }
+        val currentOnFail = rememberUpdatedState { failed = true }
+
         if (failed) {
             fallback()
         } else {
@@ -93,49 +104,42 @@ internal fun KaTeXFormulaView(
                 if (heightDp <= 0f) {
                     fallback()
                 }
-                key(renderKey) {
-                    AndroidView(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (heightDp > 0f) heightDp.dp else 1.dp),
-                        factory = { ctx ->
-                            createFormulaWebView(
-                                context = ctx,
-                                html = html,
-                                onMeasured = { measured ->
-                                    if (measured > 0f) {
-                                        heightDp = measured
-                                        failed = false
-                                    }
-                                },
-                                onFail = { failed = true }
-                            )
-                        },
-                        onRelease = { view ->
-                            runCatching {
-                                view.stopLoading()
-                                // 先换上默认回调：销毁过程中的报错不能再打回 Compose 状态
-                                view.webViewClient = WebViewClient()
-                                view.destroy()
-                            }
-                        },
-                        update = { view ->
-                            // 用显式 getTag/setTag：View 上有 setTag(Int, Any?) 重载，
-                            // 属性语法在这里容易误读，也避免依赖合成属性的推断
-                            val loaded = view.getTag() as? String
-                            if (loaded != html) {
-                                view.setTag(html)
-                                view.loadDataWithBaseURL(
-                                    "https://${KaTeXPageTemplate.ASSET_HOST}/",
-                                    html,
-                                    "text/html",
-                                    "utf-8",
-                                    null
-                                )
-                            }
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (heightDp > 0f) heightDp.dp else 1.dp),
+                    factory = { ctx ->
+                        createFormulaWebView(
+                            context = ctx,
+                            html = html,
+                            onMeasured = { measured -> currentOnMeasured.value(measured) },
+                            onFail = { currentOnFail.value() }
+                        )
+                    },
+                    onRelease = { view ->
+                        runCatching {
+                            view.stopLoading()
+                            // 先换上默认回调：销毁过程中的报错不能再打回 Compose 状态
+                            view.webViewClient = WebViewClient()
+                            view.destroy()
                         }
-                    )
-                }
+                    },
+                    update = { view ->
+                        // 用显式 getTag/setTag：View 上有 setTag(Int, Any?) 重载，
+                        // 属性语法在这里容易误读，也避免依赖合成属性的推断
+                        val loaded = view.getTag() as? String
+                        if (loaded != html) {
+                            view.setTag(html)
+                            view.loadDataWithBaseURL(
+                                "https://${KaTeXPageTemplate.ASSET_HOST}/",
+                                html,
+                                "text/html",
+                                "utf-8",
+                                null
+                            )
+                        }
+                    }
+                )
             }
         }
     }
@@ -171,6 +175,7 @@ private fun createFormulaWebView(
 ): WebView {
     val web = WebView(context)
     var settled = false
+    var loadGeneration = 0
     web.setTag(html)
 
     web.settings.apply {
@@ -195,32 +200,51 @@ private fun createFormulaWebView(
     web.overScrollMode = View.OVER_SCROLL_NEVER
     web.setPadding(0, 0, 0, 0)
 
-    fun report(attempt: Int) {
+    fun report(attempt: Int, generation: Int) {
+        if (generation != loadGeneration) return
         // 卡片滑出屏幕后 WebView 可能已经 destroy，这里一律用 runCatching 包住：
         // 已销毁实例上调 evaluateJavascript 会抛 IllegalStateException。
         runCatching {
             web.evaluateJavascript(FIT_SCRIPT) { raw ->
+                if (generation != loadGeneration) return@evaluateJavascript
                 val height = parseDims(raw)
                 if (height != null) {
                     settled = true
                     onMeasured(height)
                     // 字体是异步加载的：首批字形落盘后高度会差几个像素，再校准一次。
                     if (attempt == 0) {
-                        runCatching { web.postDelayed({ report(1) }, 120) }
+                        runCatching { web.postDelayed({ report(1, generation) }, 120) }
                     }
                 } else if (!settled) {
                     // 量不出尺寸 = KaTeX 没跑起来（脚本缺失/报错），交给原生兜底。
-                    if (attempt >= 1) onFail() else runCatching { web.postDelayed({ report(1) }, 120) }
+                    if (attempt >= 1) onFail() else runCatching { web.postDelayed({ report(1, generation) }, 120) }
                 }
             }
         }
     }
 
     web.webViewClient = object : WebViewClient() {
+        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            loadGeneration += 1
+            settled = false
+        }
+
         override fun shouldInterceptRequest(
             view: WebView?,
             request: WebResourceRequest?
-        ): WebResourceResponse? = openKatexAsset(context, request?.url)
+        ): WebResourceResponse? {
+            val url = request?.url
+            val scheme = url?.scheme?.lowercase()
+            if (scheme == "data" || scheme == "about") return null
+            return openKatexAsset(context, url) ?: WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                403,
+                "Forbidden",
+                emptyMap(),
+                ByteArrayInputStream(ByteArray(0))
+            )
+        }
 
         override fun shouldOverrideUrlLoading(
             view: WebView?,
@@ -242,7 +266,7 @@ private fun createFormulaWebView(
 
         override fun onPageFinished(view: WebView?, url: String?) {
             view ?: return
-            report(0)
+            report(0, loadGeneration)
         }
     }
 
@@ -267,7 +291,7 @@ private fun openKatexAsset(context: Context, url: Uri?): WebResourceResponse? {
     val host = target.host?.lowercase() ?: return null
     if (host != KaTeXPageTemplate.ASSET_HOST) return null
     val path = target.path ?: return null
-    if (!path.startsWith("/")) return null
+    if (!path.startsWith("/") || path.contains("..") || path.contains('\\')) return null
     val mime = when {
         path.endsWith(".js") -> "application/javascript"
         path.endsWith(".css") -> "text/css"

@@ -34,17 +34,18 @@ class UpstreamCache {
     this.inflight = new Map();
   }
 
-  /** 拉一次上游；同一 cwd 并发调用共享同一个 Promise（单飞）。 */
+  /** 拉一次上游；同一 cwd 并发调用共享同一个 Promise（单飞），键按平台规则规范化。 */
   refresh(cwd) {
-    const existing = this.inflight.get(cwd);
+    const key = UpstreamCache.normalizeKey(cwd);
+    const existing = this.inflight.get(key);
     if (existing) return existing;
     const promise = (async () => {
       try {
         const response = await this.fetchStatus(cwd);
         // 只缓存成功结果：上游 5xx 不该被当成「正常状态」留 2 分钟。
         if (response && response.status === 200) {
-          this.entries.delete(cwd);
-          this.entries.set(cwd, { response, storedAt: this.now() });
+          this.entries.delete(key);
+          this.entries.set(key, { response, storedAt: this.now() });
           while (this.entries.size > this.maxEntries) {
             const oldestKey = this.entries.keys().next().value;
             if (oldestKey === undefined) break;
@@ -52,20 +53,20 @@ class UpstreamCache {
           }
         } else {
           // 上游返回错误时驱逐超期老缓存，避免长期返回失效状态
-          this.entries.delete(cwd);
+          this.entries.delete(key);
         }
         return response;
       } catch (err) {
-        const old = this.entries.get(cwd);
+        const old = this.entries.get(key);
         if (old && this.now() - old.storedAt > this.ttlMs * 3) {
-          this.entries.delete(cwd);
+          this.entries.delete(key);
         }
         throw err;
       } finally {
-        this.inflight.delete(cwd);
+        this.inflight.delete(key);
       }
     })();
-    this.inflight.set(cwd, promise);
+    this.inflight.set(key, promise);
     return promise;
   }
 
@@ -117,7 +118,8 @@ class UpstreamCache {
    * @returns {Promise<{source:'fresh'|'stale'|'miss', response?:object}>}
    */
   async get(cwd) {
-    const entry = this.entries.get(cwd);
+    const key = UpstreamCache.normalizeKey(cwd);
+    const entry = this.entries.get(key);
     if (entry && this.now() - entry.storedAt < this.ttlMs) {
       return { source: 'fresh', response: entry.response };
     }

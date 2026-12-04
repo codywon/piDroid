@@ -3,6 +3,14 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.62] - 2026-12-05
+### 🛡️ 安全与部署加固
+- **FRP 服务端安全基线**：`deploy/frp` 启用 `transport.tls.force = true`，`frps.service` 加固 `ProtectSystem=strict` / `NoNewPrivileges=true` / `PrivateTmp=true` 并配置 `RuntimeDirectory=frp`（`0700`），`start-frps.sh` 改以 `umask 077` / `0600` 将 `proxyBindAddr` 前置于运行期配置头部。
+- **伴侣网关防护与脱敏**：全路径与错误日志剥离/脱敏 `?token=`；`authMiddleware` 限定仅 `GET .../events` 允许 query token（大小写不敏感 Bearer，放行后从 `req.url` / `req.originalUrl` 剥除）；401 日志改异步队列与指纹/分钟双节流；`/api/skills/content` 越界直返 403 且限制 5MB；`/api/files/raw` 封禁盘符根与高危系统/用户总目录（兼容 Windows/macOS 大小写）并为 SVG 加 `nosniff` + `sandbox`；`/api/cwd/browse` 与 `/api/mobile/crash` 补齐入参/频控与文件数轮转；兜底错误中间件精确映射 500/413/400。
+- **Android 端安全收敛**：`GenerativeUi` / `DocxArtifactCard` / `KaTeXFormulaView` 禁用 `domStorageEnabled` 与自动弹窗、显式拦截非受控导航与请求（微组件接入 CSP 并保留受控白名单 CDN 放行）；新增 `ConnectLinkValidator` 阻止 userinfo/`\` 欺骗并在 `ConnectLinkConfirmDialog` 醒目展示 `displayAuthority`；`AppUpdateManager` 更新校验移除不安全镜像回退、修复 `release.apk` 早退漏采 `checksums.txt` 与预发布版本数字分段比对；媒体缓存与会话快照隔离连接维度。
+### ⚙️ 稳定性、性能与精简
+- **客户端与网关运行期优化**：`PiApp` 持有全局共享 `AppPreferences` / `PiApiClient` / `PiSseClient` 单实例；`MainActivity` 对 SSE 文本增量引入 40ms 批量合并与无界流缓冲，仅在 404 时回退拉全量会话列表；`KeepAliveManager` 增加长任务 WakeLock 续期与 Android Q+ 低延迟 Wi-Fi Lock；`ChatScreen` 用 `derivedStateOf` 收敛大纲重算，`KaTeXFormulaView` 复用 `WebView` 并加跨页代次守卫；修复 `HistoryPageDeduplicator` 并行工具卡去重、`MediaByteCache` 流式上限/取消与 `.tmp` 竞态、`OfficeXmlPreview` 跳过条目解压预算与实体解码复杂度；`archive-sessions.js` 压缩先落 `.tmp` 后原子更新清单，网关缓存按平台统一 cwd 键。
+- **精简与 CI 门禁**：清理已下线 `GlobalModelsTab` 死代码、无用 `FileWatchDebouncer` / `MarkdownText` 及冗余依赖（`lifecycle-viewmodel-compose`、`ui-tooling-preview`、`@earendil-works/pi-ai`）；GitHub Actions 新增带 npm 缓存的 `Run Server Unit Tests` 门禁，并补齐服务端与 Android 纯 JVM 回归单测。
 ## [2.0.61] - 2026-11-30
 ### 📁 pi-web 0.20.0 对齐（上）文件树写操作
 - **文件管理器支持新建文件夹、重命名、移动与删除**：接入 `POST /api/files/<path>?type=mkdir|move|delete`。顶栏新增「新建文件夹」，长按目录/文件行新增「在此新建文件夹… / 重命名… / 移动到… / 删除…」（移动弹窗提供上级目录与当前子目录快捷选择，删除二次确认醒目标明永久删除不可恢复）。

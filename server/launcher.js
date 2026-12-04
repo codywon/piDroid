@@ -21,7 +21,9 @@ const { StallRecorder } = require('./stall-recorder');
 const {
   checkUrlAlive,
   isPortListening,
+  parseNetstatPid,
   portOwnerPid,
+  killProcessTree,
   probeWithRetry,
   waitForReady,
   waitForReadyOrExit,
@@ -110,6 +112,7 @@ function checkGatewayRunning(port, timeoutMs = 800) {
         method: 'GET',
         timeout: timeoutMs
       }, (res) => {
+        res.resume();
         // 401(未授权) 或 200(已授权) 均证明是 companion gateway 在运行
         resolve(res.statusCode === 401 || res.statusCode === 200);
       });
@@ -202,21 +205,7 @@ function resolveConnectHost() {
   return { mode, connectHost: localHost, configPath: '' };
 }
 
-// 2. 递归清理子进程树 (防止 Windows 或 POSIX 残留后台孤儿进程)
-function killProcessTree(pid) {
-  if (!pid) return;
-  if (process.platform === 'win32') {
-    try {
-      execSync(`taskkill /pid ${pid} /T /F >nul 2>&1`, { windowsHide: true });
-    } catch (e) {}
-  } else {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch (e) {
-      try { process.kill(pid, 'SIGTERM'); } catch (err) {}
-    }
-  }
-}
+// 2. 递归清理子进程树（实现收敛在 startup-probe.js）
 
 // 优雅退出管理
 let isShuttingDown = false;
@@ -408,23 +397,12 @@ function piWebDiagnostics(port) {
     return pid ? `pid=${pid}` : 'pi-web 端口无人监听（进程已退出）';
   }
   return new Promise((resolve) => {
-    exec('netstat -ano -p TCP', { timeout: 3000, windowsHide: true }, (netErr, netOut) => {
+    exec('netstat -ano', { timeout: 3000, windowsHide: true }, (netErr, netOut) => {
       if (netErr && !netOut) {
         resolve(`port=${portNum}（端口探测失败: ${netErr.message}）`);
         return;
       }
-      let targetPid = null;
-      for (const rawLine of String(netOut || '').split(/\r?\n/)) {
-        const parts = rawLine.trim().split(/\s+/);
-        if (parts.length < 5) continue;
-        if (parts[0].toUpperCase() !== 'TCP' || parts[3].toUpperCase() !== 'LISTENING') continue;
-        if (!parts[1].endsWith(`:${portNum}`)) continue;
-        const pid = Number(parts[parts.length - 1]);
-        if (Number.isInteger(pid) && pid > 0) {
-          targetPid = pid;
-          break;
-        }
-      }
+      const targetPid = parseNetstatPid(netOut, portNum);
       if (!targetPid) {
         resolve('pi-web 端口无人监听（进程已退出）');
         return;
@@ -520,6 +498,7 @@ function spawnPiWeb(cmd, cmdArgs, useShell, extraEnv = {}, cwd) {
   const proc = spawn(cmd, cmdArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: useShell,
+    detached: process.platform !== 'win32',
     // useShell 时真正被拉起来的是 cmd.exe → pi-web.cmd → node。launcher 跑在
     // 没有可见控制台的上下文里（计划任务 / start-hidden.vbs），不带 windowsHide
     // 的话 cmd.exe 会新申请一个可见控制台窗口，用户那边就是黑窗一闪。

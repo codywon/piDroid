@@ -14,12 +14,14 @@ import com.pi.app.data.model.TokenStats
 import com.pi.app.data.model.stripAnsi
 import com.pi.app.data.storage.AppPreferences
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -706,18 +708,25 @@ class PiSseClient(private val prefs: AppPreferences) {
             // query 里的 token 等于把网关密钥明文落盘。
             val encodedSessionId = FileListParsing.encodePathSegment(sessionId)
             val url = "$baseUrl/api/agent/$encodedSessionId/events"
-            val request = Request.Builder()
-                .url(url)
-                .header("Accept", "text/event-stream")
-                .header("Cache-Control", "no-cache")
-                .header("Connection", "keep-alive")
-                // 关键：必须显式声明 identity。不写这一行 OkHttp 会自动加
-                // Accept-Encoding: gzip，而 gzip 流必须攒满缓冲区才能解压，
-                // SSE 就会被「打包」成一批一批到达 —— 表现为正文挤牙膏、
-                // 流式速率经常读到 0。
-                .header("Accept-Encoding", "identity")
-                .header("Authorization", "Bearer $token")
-                .build()
+            val request = runCatching {
+                Request.Builder()
+                    .url(url)
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .header("Connection", "keep-alive")
+                    // 关键：必须显式声明 identity。不写这一行 OkHttp 会自动加
+                    // Accept-Encoding: gzip，而 gzip 流必须攒满缓冲区才能解压，
+                    // SSE 就会被「打包」成一批一批到达 —— 表现为正文挤牙膏、
+                    // 流式速率经常读到 0。
+                    .header("Accept-Encoding", "identity")
+                    .header("Authorization", "Bearer $token")
+                    .build()
+            }.getOrElse { err ->
+                Log.w("PiSseClient", "Invalid SSE URL '$url': ${err.message}")
+                updateState(SseConnectionState.DISCONNECTED)
+                trySend(AgentSseEvent(type = "connection_state", connectionState = SseConnectionState.DISCONNECTED.name))
+                return
+            }
 
             val slot = StreamSlot()
             val listener = object : EventSourceListener() {
@@ -840,7 +849,7 @@ class PiSseClient(private val prefs: AppPreferences) {
             }
             updateState(SseConnectionState.DISCONNECTED)
         }
-    }
+    }.buffer(Channel.UNLIMITED)
 
     internal fun parsePiWebSsePayload(eventTypeHeader: String?, rawData: String): List<AgentSseEvent> =
         Companion.parsePiWebSsePayload(eventTypeHeader, rawData)

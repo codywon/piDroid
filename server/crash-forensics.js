@@ -27,6 +27,11 @@ function redactLine(line) {
     .replace(/((?:password|passwd|secret|api[_-]?key)\s*[=:]\s*)[^\s,"}&]+/gi, '$1***');
 }
 
+/** 脱敏 URL 中的 token 查询参数及换行符，防止凭证或日志注入进入日志。 */
+function redactUrl(rawUrl) {
+  return redactLine(String(rawUrl || '').replace(/[\r\n]+/g, ' ').replace(/([?&]token=)[^&\s]+/gi, '$1***'));
+}
+
 /** "1,048,576 K" → MB（KiB/1024）。非数字返回 null。 */
 function parseMemoryCell(cell) {
   const digits = String(cell || '').replace(/[^\d]/g, '');
@@ -56,27 +61,6 @@ function parseWindowsTasklistCsv(csv) {
     if (kb !== null && (max === null || kb > max)) max = kb;
   }
   return max;
-}
-
-/** 取某个 PID 的常驻内存（MB）；平台不支持或进程已退出时返回 null。绝不抛。 */
-function sampleProcessMemoryMb(pid) {
-  if (!pid) return null;
-  try {
-    if (process.platform === 'win32') {
-      const out = execSync(`tasklist /FI "PID eq ${Number(pid)}" /FO CSV /NH`, {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 4000,
-        windowsHide: true
-      });
-      return parseWindowsTasklistCsv(out);
-    }
-    const status = require('fs').readFileSync(`/proc/${Number(pid)}/status`, 'utf8');
-    const m = status.match(/VmRSS:\s+(\d+)\s+kB/);
-    return m ? Math.round(Number(m[1]) / 1024) : null;
-  } catch (e) {
-    return null;
-  }
 }
 
 /**
@@ -242,10 +226,10 @@ class CrashForensics {
 module.exports = {
   CrashForensics,
   redactLine,
+  redactUrl,
   parseWindowsTasklistCsv,
   parseProcessRows,
   sumProcessTreeMb,
-  sampleProcessMemoryMb,
   sampleProcessTreeMemoryMb,
   FORENSIC_TAIL_LINES,
   FORENSIC_MAX_LINE_CHARS

@@ -256,12 +256,13 @@ fun SessionListScreen(
 
     // 排序提交后本地顺序继续生效，直到服务端 ui-state 回读到新顺序（或超时）才让位给真源：
     // 否则会出现「松手先闪回旧顺序、回包到了再跳一次」，这正是拖动看起来很跳的第二个原因。
+    val latestServerWorkspaceOrder by rememberUpdatedState(serverWorkspaceOrder)
     LaunchedEffect(wsCommitTick) {
         if (wsCommitTick == 0) return@LaunchedEffect
         val pending = wsOrderOverride
-        val baseline = serverWorkspaceOrder
+        val baseline = latestServerWorkspaceOrder
         withTimeoutOrNull(5000L) {
-            snapshotFlow { serverWorkspaceOrder }.first { it != baseline }
+            snapshotFlow { latestServerWorkspaceOrder }.first { it != baseline }
         }
         // 期间若又开始了新的拖动，覆盖已被换成新顺序，不能动它
         if (wsOrderOverride === pending) wsOrderOverride = null

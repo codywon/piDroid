@@ -82,9 +82,6 @@ object AppUpdateManager {
     private const val KEY_IGNORED_TAG = "key_ignored_version_tag"
     private const val KEY_LAST_CHECK_TIME = "key_last_check_timestamp"
 
-    /** CI 随 Release 一同发布的 sha256 清单文件名。 */
-    private const val CHECKSUMS_ASSET_NAME = "checksums.txt"
-
     /** 低于此体积的下载结果不可能是有效 APK（多半是 404 错误页）。 */
     private const val MIN_APK_BYTES = 3L * 1024 * 1024
 
@@ -107,7 +104,6 @@ object AppUpdateManager {
     private const val RANK_PROBE_CHUNK_BYTES = 4096
 
     private const val HEX_CHARS = "0123456789abcdef"
-    private val CHECKSUM_WHITESPACE = Regex("\\s+")
 
     /** 第三方镜像源。默认不启用：仅当用户显式开启后才会参与下载竞速。 */
     private data class MirrorSource(
@@ -154,22 +150,8 @@ object AppUpdateManager {
      * 语义化版本号比对：判断 remote 是否大于 current
      * 例如："1.0.1" > "1.0.0" => true; "1.1.0" > "1.0.9" => true
      */
-    fun isNewerVersion(current: String, remote: String): Boolean {
-        val curClean = current.trim().removePrefix("v").removePrefix("V")
-        val remClean = remote.trim().removePrefix("v").removePrefix("V")
-
-        val curParts = curClean.split(".").mapNotNull { it.toIntOrNull() }
-        val remParts = remClean.split(".").mapNotNull { it.toIntOrNull() }
-
-        val maxLen = maxOf(curParts.size, remParts.size)
-        for (i in 0 until maxLen) {
-            val curVal = curParts.getOrElse(i) { 0 }
-            val remVal = remParts.getOrElse(i) { 0 }
-            if (remVal > curVal) return true
-            if (remVal < curVal) return false
-        }
-        return false
-    }
+    fun isNewerVersion(current: String, remote: String): Boolean =
+        AppUpdateParsing.isNewerVersion(current, remote)
 
     private fun JSONObject.optCleanString(key: String, fallback: String = ""): String =
         if (isNull(key)) fallback else optString(key, fallback)
@@ -208,43 +190,28 @@ object AppUpdateManager {
                 }
 
                 val assets = json.optJSONArray("assets")
-                var targetDownloadUrl = ""
-                var targetFileSize = 0L
-                var checksumsUrl: String? = null
-                var expectedSha256: String? = null
-
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.optJSONObject(i) ?: continue
-                        val assetName = asset.optCleanString("name")
-
-                        // CI 随包发布的 sha256sum 清单
-                        if (assetName.equals(CHECKSUMS_ASSET_NAME, ignoreCase = true)) {
-                            checksumsUrl = asset.optCleanString("browser_download_url").takeIf { it.isNotBlank() }
-                            continue
-                        }
-                        if (!assetName.endsWith(".apk", ignoreCase = true)) continue
-
-                        if (assetName.contains("release", ignoreCase = true) || targetDownloadUrl.isEmpty()) {
-                            targetDownloadUrl = asset.optCleanString("browser_download_url")
-                            targetFileSize = asset.optLong("size", 0L)
-                            // GitHub 对较新上传的 asset 提供 "sha256:<hex>" 形式的 digest
-                            expectedSha256 = asset.optCleanString("digest")
-                                .takeIf { it.startsWith("sha256:", ignoreCase = true) }
-                                ?.substringAfter(':')
-                                ?.trim()
-                                ?.lowercase(Locale.US)
-                                ?.takeIf { it.length == 64 && it.all { c -> c in "0123456789abcdef" } }
-                            if (assetName.contains("release", ignoreCase = true)) {
-                                break
-                            }
+                val parsedAssets = buildList {
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(i) ?: continue
+                            add(
+                                ReleaseAssetEntry(
+                                    name = asset.optCleanString("name"),
+                                    downloadUrl = asset.optCleanString("browser_download_url"),
+                                    size = asset.optLong("size", 0L),
+                                    digest = asset.optCleanString("digest").takeIf { it.isNotBlank() }
+                                )
+                            )
                         }
                     }
                 }
+                val selectedAssets = AppUpdateParsing.selectReleaseAssets(parsedAssets)
+                    ?: return@withContext UpdateCheckResult.Error("未在 Release 中找到适用的 APK 安装包")
 
-                if (targetDownloadUrl.isBlank()) {
-                    return@withContext UpdateCheckResult.Error("未在 Release 中找到适用的 APK 安装包")
-                }
+                val targetDownloadUrl = selectedAssets.downloadUrl
+                val targetFileSize = selectedAssets.fileSize
+                val checksumsUrl = selectedAssets.checksumsUrl
+                val expectedSha256 = selectedAssets.expectedSha256
 
                 val mirrorUrls = MIRROR_SOURCES.map { it.prefix + targetDownloadUrl }
                 val updateInfo = UpdateInfo(
@@ -275,36 +242,8 @@ object AppUpdateManager {
     /**
      * 规范化 Release Notes：剔除与更新无关的下载说明、宣传标语，只保留简洁的更新与修复条目
      */
-    private fun cleanChangelogMarkdown(raw: String): String {
-        if (raw.isBlank()) return "- 优化智能体连接稳定性与界面交互体验"
-        val lines = raw.lines()
-        val filtered = mutableListOf<String>()
-        var skipSection = false
-        for (line in lines) {
-            val trimmed = line.trim()
-            if (trimmed.startsWith("#") && (trimmed.contains("下载") || trimmed.contains("安装") || trimmed.contains("首发版本"))) {
-                skipSection = true
-                continue
-            }
-            if (skipSection) {
-                if (trimmed.startsWith("#")) {
-                    skipSection = false
-                } else {
-                    continue
-                }
-            }
-            if (trimmed.contains("直接下载下方附件") ||
-                trimmed.startsWith("Full Changelog", ignoreCase = true) ||
-                trimmed.startsWith("**Full Changelog**", ignoreCase = true) ||
-                trimmed.contains("compare/v")
-            ) {
-                continue
-            }
-            filtered.add(line)
-        }
-        val result = filtered.joinToString("\n").trim()
-        return result.ifBlank { raw.trim() }
-    }
+    private fun cleanChangelogMarkdown(raw: String): String =
+        AppUpdateParsing.cleanChangelogMarkdown(raw)
 
     data class DownloadChannel(
         val name: String,
@@ -522,42 +461,25 @@ object AppUpdateManager {
         return null
     }
 
-    /** 优先用 asset digest；缺失时拉取 checksums.txt 解析。 */
+    /** 优先用 asset digest；缺失时仅从官方 GitHub 拉取 checksums.txt（不经由第三方镜像以保持校验信源独立）。 */
     private fun resolveExpectedSha256(info: UpdateInfo): String? {
         if (!info.expectedSha256.isNullOrBlank()) return info.expectedSha256
         val url = info.checksumsUrl ?: return null
-        return try {
+        val targetFileName = info.downloadUrl.substringAfterLast('/')
+        return runCatching {
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "piDroid-Mobile-App")
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    Log.w(TAG, "checksums.txt returned HTTP ${response.code}")
-                    return null
+                    Log.w(TAG, "checksums.txt returned HTTP ${response.code} from $url")
+                    null
+                } else {
+                    AppUpdateParsing.parseChecksums(response.body?.string(), targetFileName)
                 }
-                parseChecksums(response.body?.string(), info.downloadUrl.substringAfterLast('/'))
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to fetch checksums.txt: ${e.message}")
-            null
-        }
-    }
-
-    /** 解析 `sha256sum` 输出（`<64hex>  <filename>`），只认文件名完全匹配的条目。 */
-    private fun parseChecksums(text: String?, targetFileName: String): String? {
-        if (text.isNullOrBlank() || targetFileName.isBlank()) return null
-        for (line in text.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-            val parts = trimmed.split(CHECKSUM_WHITESPACE, limit = 2)
-            if (parts.size < 2) continue
-            val hash = parts[0].lowercase(Locale.US)
-            if (hash.length != 64 || !hash.all { it in "0123456789abcdef" }) continue
-            val fileName = parts[1].trim().removePrefix("*").substringAfterLast('/')
-            if (fileName == targetFileName) return hash
-        }
-        return null
+        }.getOrNull()
     }
 
     private fun sha256Hex(file: File): String? = try {

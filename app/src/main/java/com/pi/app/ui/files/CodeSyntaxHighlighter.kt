@@ -3,7 +3,6 @@ package com.pi.app.ui.files
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import com.pi.app.ui.theme.AppTheme
@@ -340,49 +339,6 @@ object CodeSyntaxHighlighter {
                     CodeTokenType.PLAIN_TEXT -> SpanStyle(color = theme.textPrimary)
                 }
                 addStyle(style, start, length)
-            }
-        }
-    }
-
-    /**
-     * 将代码字符串转换为带主题样式的 [AnnotatedString]。
-     */
-    fun highlight(
-        code: String,
-        extOrLang: String,
-        theme: AppTheme
-    ): AnnotatedString {
-        val lines = code.split('\n')
-        if (lines.size > MAX_HIGHLIGHT_LINES) {
-            return buildAnnotatedString {
-                append(code)
-                addStyle(SpanStyle(color = theme.textPrimary, fontFamily = FontFamily.Monospace), 0, code.length)
-            }
-        }
-
-        val lang = resolveLanguage(extOrLang)
-        return buildAnnotatedString {
-            lines.forEachIndexed { idx, line ->
-                val tokens = tokenizeLine(line, lang)
-                for (token in tokens) {
-                    val start = length
-                    append(token.text)
-                    val style = when (token.type) {
-                        CodeTokenType.KEYWORD -> SpanStyle(color = theme.primary, fontWeight = FontWeight.Bold)
-                        CodeTokenType.PROPERTY_KEY -> SpanStyle(color = theme.primary, fontWeight = FontWeight.SemiBold)
-                        CodeTokenType.STRING -> SpanStyle(color = theme.success)
-                        CodeTokenType.COMMENT -> SpanStyle(color = theme.textMuted, fontStyle = FontStyle.Italic)
-                        CodeTokenType.NUMBER -> SpanStyle(color = theme.warning)
-                        CodeTokenType.FUNCTION_CALL -> SpanStyle(color = theme.featureThinking)
-                        CodeTokenType.PUNCTUATION -> SpanStyle(color = theme.textSecondary)
-                        CodeTokenType.TYPE_OR_ANNOTATION -> SpanStyle(color = theme.featureThinking)
-                        CodeTokenType.PLAIN_TEXT -> SpanStyle(color = theme.textPrimary)
-                    }
-                    addStyle(style, start, length)
-                }
-                if (idx < lines.size - 1) {
-                    append("\n")
-                }
             }
         }
     }

@@ -263,23 +263,32 @@ object CjkMarkdownNormalizer {
             s = PSEUDO_LIST_REGEX.replace(s) { "${it.groupValues[1]}- " }
         }
 
-        // 3. 粗体归一化与孤立清理（移除有损的强制插入空格正则，杜绝 ** ( 裸露）
+        // 3. 粗体归一化与孤立清理（跳过行内代码区间，且步长 +2 避免把 **** 分隔线算成奇数）
         if (s.contains("*") || s.contains("_")) {
             s = INNER_BOLD_WHITESPACE_ASTERISK.replace(s) { "**${it.groupValues[1]}**" }
             s = INNER_BOLD_WHITESPACE_UNDERSCORE.replace(s) { "__${it.groupValues[1]}__" }
+            val protectedRanges = if (s.contains('`')) {
+                INLINE_CODE_SPAN.findAll(s).map { it.range }.toList()
+            } else {
+                emptyList()
+            }
             var count = 0
+            var lastUnprotectedIdx = -1
             var searchFrom = 0
             while (true) {
                 val idx = s.indexOf("**", searchFrom)
                 if (idx < 0) break
-                count++
-                searchFrom = idx + 1
-            }
-            if (count % 2 != 0) {
-                val lastIdx = s.lastIndexOf("**")
-                if (lastIdx >= 0) {
-                    s = s.substring(0, lastIdx) + s.substring(lastIdx + 2)
+                val inCode = protectedRanges.any { idx in it || (idx + 1) in it }
+                if (!inCode) {
+                    count++
+                    lastUnprotectedIdx = idx
+                    searchFrom = idx + 2
+                } else {
+                    searchFrom = idx + 1
                 }
+            }
+            if (count % 2 != 0 && lastUnprotectedIdx >= 0) {
+                s = s.substring(0, lastUnprotectedIdx) + s.substring(lastUnprotectedIdx + 2)
             }
         }
 
@@ -426,7 +435,7 @@ fun MarkdownRenderer(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             blocks.forEachIndexed { idx, block ->
-                key(idx, block) {
+                key(idx) {
                     MarkdownBlock(block, isUser, stableOnOpenLink)
                 }
             }

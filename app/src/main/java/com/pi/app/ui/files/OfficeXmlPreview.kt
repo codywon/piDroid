@@ -39,7 +39,7 @@ internal object OfficeXmlPreview {
     /** 解包后单条目上限（防止 zip 炸弹把内存吃穿） */
     private const val MAX_ENTRY_BYTES = 8 * 1024 * 1024
     /** 单次解析总解压字节上限 */
-    private const val MAX_TOTAL_BYTES = 16 * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 16 * 1024 * 1024
     /** 解包条目数量上限 */
     private const val MAX_ZIP_ENTRIES = 1000
 
@@ -73,25 +73,48 @@ internal object OfficeXmlPreview {
         val result = HashMap<String, String>()
         var entryCount = 0
         var totalBytes = 0
+        val scratch = ByteArray(8 * 1024)
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 if (++entryCount > MAX_ZIP_ENTRIES) break
                 if (entry.isDirectory) continue
+                val remainingBudget = MAX_TOTAL_BYTES - totalBytes
+                if (remainingBudget <= 0) throw ZipBudgetExceededException()
                 val name = entry.name
                 val needed = name == "xl/workbook.xml" ||
                     name == "xl/sharedStrings.xml" ||
                     (name.startsWith("xl/worksheets/") && name.endsWith(".xml")) ||
                     (name.startsWith("ppt/slides/slide") && name.endsWith(".xml"))
-                if (!needed) continue
-                val remainingBudget = MAX_TOTAL_BYTES - totalBytes
-                if (remainingBudget <= 0) throw ZipBudgetExceededException()
+                if (!needed) {
+                    totalBytes += skipEntryWithinBudget(zip, remainingBudget, scratch)
+                    continue
+                }
                 val (text, readBytes) = readEntryText(zip, remainingBudget)
                 totalBytes += readBytes
                 result[name] = text
             }
         }
         return result
+    }
+
+    /** 跳过无关条目时仍计入总解压预算，防止无关超大压缩条目在 closeEntry 时引发 Zip Bomb。 */
+    private fun skipEntryWithinBudget(
+        zip: ZipInputStream,
+        remainingTotalBudget: Int,
+        scratch: ByteArray
+    ): Int {
+        var total = 0
+        while (true) {
+            val read = zip.read(scratch)
+            if (read < 0) break
+            if (read == 0) continue
+            if (read > remainingTotalBudget - total) {
+                throw ZipBudgetExceededException()
+            }
+            total += read
+        }
+        return total
     }
 
     private fun readEntryText(zip: ZipInputStream, remainingTotalBudget: Int): Pair<String, Int> {
@@ -342,7 +365,16 @@ internal object OfficeXmlPreview {
                 i++
                 continue
             }
-            val semi = text.indexOf(';', i)
+            val searchLimit = minOf(text.length, i + 12)
+            var semi = -1
+            var j = i + 1
+            while (j < searchLimit) {
+                if (text[j] == ';') {
+                    semi = j
+                    break
+                }
+                j++
+            }
             if (semi < 0) {
                 sb.append(ch)
                 i++

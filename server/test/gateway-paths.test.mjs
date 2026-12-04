@@ -11,6 +11,7 @@ const {
   isSafeNameSegment,
   resolveSkillDocument,
   resolveMediaReadPath,
+  isDisallowedMediaRoot,
   autoHealLocalModelsJson,
 } = await import("../gateway.js");
 
@@ -297,6 +298,34 @@ test("GET /api/files/raw serves media inside the session cwd only", async () => 
       `/api/files/raw?path=${encodeURIComponent(outsideHome("shot.png"))}&cwd=${encodeURIComponent(dir)}`
     );
     assert.equal(outside.status, 403);
+
+    const svg = path.join(dir, "chart.svg");
+    fs.writeFileSync(svg, "<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+    const svgRes = await authed(
+      `/api/files/raw?path=${encodeURIComponent(svg)}&cwd=${encodeURIComponent(dir)}`
+    );
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get("x-content-type-options"), "nosniff");
+    assert.match(svgRes.headers.get("content-security-policy") || "", /sandbox/);
+
+    const systemRoot = process.platform === "win32" ? "C:\\Users" : "/etc";
+    assert.equal(resolveMediaReadPath(svg, systemRoot), null);
+    assert.equal(isDisallowedMediaRoot("/Users", "darwin"), true);
+    assert.equal(isDisallowedMediaRoot("/Library", "darwin"), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GET /api/skills/content returns 403 on rejected explicit path instead of proxying", async () => {
+  const dir = tempDir("pidroid-http-skill-deny-");
+  try {
+    const secret = path.join(dir, "notes.md");
+    fs.writeFileSync(secret, "private");
+    const res = await authed(
+      `/api/skills/content?filePath=${encodeURIComponent(secret)}&cwd=${encodeURIComponent(dir)}`
+    );
+    assert.equal(res.status, 403);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

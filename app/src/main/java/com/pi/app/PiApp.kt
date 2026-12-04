@@ -2,6 +2,9 @@ package com.pi.app
 
 import android.app.Application
 import android.util.Log
+import com.pi.app.data.storage.AppPreferences
+import com.pi.app.network.PiApiClient
+import com.pi.app.network.PiSseClient
 import java.io.File
 
 /**
@@ -16,8 +19,18 @@ import java.io.File
  */
 class PiApp : Application() {
 
+    lateinit var prefs: AppPreferences
+        private set
+    lateinit var apiClient: PiApiClient
+        private set
+    lateinit var sseClient: PiSseClient
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        prefs = AppPreferences(applicationContext)
+        apiClient = PiApiClient(prefs)
+        sseClient = PiSseClient(prefs)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching { writeCrash(thread, error) }

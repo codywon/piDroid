@@ -72,16 +72,23 @@ import com.pi.app.network.AuthScope
 import com.pi.app.ui.theme.LocalAppTheme
 import com.pi.app.ui.theme.ThemePalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * 提供当前网关连接上下文，以便在工具卡片或 Markdown 中直接按路径加载远程工作区图片/PDF/SVG
@@ -156,21 +163,49 @@ private object MediaByteCache {
      */
     suspend fun fetchBytes(url: String, gatewayServerUrl: String, authToken: String): ByteArray? =
         networkPermits.withPermit {
-            try {
+            val request = runCatching {
                 val reqBuilder = Request.Builder().url(url).get()
                 if (authToken.isNotBlank() && AuthScope.shouldAttachToken(gatewayServerUrl, url)) {
                     reqBuilder.header("Authorization", "Bearer ${authToken.trim()}")
                 }
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bytes = resp.body?.bytes()
-                        if (bytes != null && bytes.isNotEmpty()) bytes else null
-                    } else {
-                        null
+                reqBuilder.build()
+            }.getOrElse { return@withPermit null }
+            val call = httpClient.newCall(request)
+            suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resume(null)
                     }
-                }
-            } catch (_: Exception) {
-                null
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result = runCatching {
+                            response.use { resp ->
+                                if (!resp.isSuccessful) return@use null
+                                val body = resp.body ?: return@use null
+                                val maxBytes = MediaLoadPolicy.MAX_DISK_ENTRY_BYTES
+                                val contentLength = body.contentLength()
+                                if (contentLength > maxBytes) return@use null
+                                val out = ByteArrayOutputStream(
+                                    if (contentLength in 1..maxBytes) contentLength.toInt() else 8 * 1024
+                                )
+                                val buf = ByteArray(8 * 1024)
+                                var total = 0
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read < 0) break
+                                        total += read
+                                        if (total > maxBytes) return@use null
+                                        out.write(buf, 0, read)
+                                    }
+                                }
+                                out.toByteArray().takeIf { it.isNotEmpty() }
+                            }
+                        }.getOrNull()
+                        if (cont.isActive) cont.resume(result)
+                    }
+                })
             }
         }
 
@@ -228,11 +263,13 @@ private object MediaByteCache {
         }
     }
 
-    /** 超过池上限就按 mtime 从最旧开始删（`.tmp` 残留一并清）。 */
+    /** 超过池上限就按 mtime 从最旧开始删（仅清理 60s 以上陈旧 `.tmp` 残留，避免删掉并发写入中的临时文件）。 */
     fun prune(dir: File) {
         runCatching {
+            val now = System.currentTimeMillis()
             val files = dir.listFiles()?.filter { it.isFile } ?: return
-            files.filter { it.name.endsWith(".tmp") }.forEach { it.delete() }
+            files.filter { it.name.endsWith(".tmp") && now - it.lastModified() > 60_000L }
+                .forEach { it.delete() }
             var total = files.filter { !it.name.endsWith(".tmp") }.sumOf { it.length() }
             if (total <= MediaLoadPolicy.DISK_CACHE_MAX_BYTES) return
             for (file in files.filter { !it.name.endsWith(".tmp") }.sortedBy { it.lastModified() }) {

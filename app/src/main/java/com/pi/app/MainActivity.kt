@@ -26,8 +26,10 @@ import com.pi.app.data.storage.AppPreferences
 import com.pi.app.keepalive.KeepAliveManager
 import com.pi.app.keepalive.PiForegroundService
 import com.pi.app.network.AgentCommandException
+import com.pi.app.network.ConnectLinkValidator
 import com.pi.app.network.DynamicModelCatalog
 import com.pi.app.network.GatewayErrorClassifier
+import com.pi.app.network.GatewayHttpException
 import com.pi.app.network.PiApiClient
 import com.pi.app.network.PiSseClient
 import com.pi.app.network.PromptRecovery
@@ -106,6 +108,14 @@ private val AUTO_TITLE_NOISE_CHARS = Regex("[#*`>\\[\\]]")
  */
 private val SLASH_COMMAND_PATTERN = Regex("^/([^\\s]+)(?:\\s+([\\s\\S]+))?$")
 
+private val SSE_TEXT_DELTA_EVENTS = setOf(
+    "delta",
+    "message",
+    "text_delta",
+    "content_block_delta",
+    "assistant_delta"
+)
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var prefs: AppPreferences
@@ -175,9 +185,10 @@ class MainActivity : ComponentActivity() {
         // 开启标准 Edge-to-Edge 软键盘窗口自适应，配合 ChatScreen bottomBar 的 imePadding() 将输入框平滑顶起
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        prefs = AppPreferences(this)
-        apiClient = PiApiClient(prefs)
-        sseClient = PiSseClient(prefs)
+        val app = application as PiApp
+        prefs = app.prefs
+        apiClient = app.apiClient
+        sseClient = app.sseClient
         hapticsAndNotify = PiHapticsAndNotify(this)
         keepAliveManager = KeepAliveManager(this)
 
@@ -295,19 +306,21 @@ class MainActivity : ComponentActivity() {
     private fun handleDeepLink(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme == "pidroid" && data.host == "connect") {
-            val url = data.getQueryParameter("url")?.trim() ?: return
+            val rawUrl = data.getQueryParameter("url")?.trim()
             val token = data.getQueryParameter("token")?.trim() ?: ""
             val name = data.getQueryParameter("name")?.trim()?.ifBlank { null } ?: "Remote PC"
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                Toast.makeText(this, "连接链接无效：地址必须是 http(s)", Toast.LENGTH_LONG).show()
+            intent.data = null
+            val validated = ConnectLinkValidator.validate(rawUrl)
+            if (validated == null) {
+                Toast.makeText(this, "连接链接无效：仅支持不含账号信息的 http(s) 地址", Toast.LENGTH_LONG).show()
                 return
             }
             // 只挂起，**不落盘**：等用户在确认弹窗里看清目标 host 再决定（见 MainAppNav 里的
             // ConnectLinkConfirmDialog → connectToServer）。旧实现在 ping 通后直接 saveConnection，
             // 任何网页都能不提一句就把用户换绑到攻击者服务器。
             val current = pendingConnectLink
-            if (current != null && current.url == url && current.token == token) return
-            pendingConnectLink = PendingConnectLink(url = url, token = token, name = name)
+            if (current != null && current.url == validated.normalizedUrl && current.token == token) return
+            pendingConnectLink = PendingConnectLink(url = validated.normalizedUrl, token = token, name = name)
         }
     }
 
@@ -924,14 +937,11 @@ class MainActivity : ComponentActivity() {
                     apiClient.getOlderContextPage(sid, cursor, tail = 60, leafId = olderLeafId)
                         .onSuccess { page ->
                             if (currentSession?.id != sid) return@onSuccess
-                            fun fingerprint(item: ChatItem) = "${item.role}|${item.timestamp}|${item.content.hashCode()}"
-                            val seen = (olderMessages + messages).map { fingerprint(it) }.toHashSet()
-                            val fresh = page.messages.filter { seen.add(fingerprint(it)) }
-                            if (fresh.isNotEmpty()) {
-                                // 指纹相同只是「内容重复」；key 唯一性另算一道（同一游标被重复
-                                // 拉回来时页内 id 会撞，重复 key 会直接崩进程）。
-                                olderMessages = SessionSnapshotMerge.ensureUniqueIds(fresh + olderMessages)
-                            }
+                            olderMessages = HistoryPageDeduplicator.mergeOlderPage(
+                                pageMessages = page.messages,
+                                existingOlder = olderMessages,
+                                existingCurrent = messages
+                            )
                             olderCursor = page.oldestEntryId ?: cursor
                             hasEarlierOnServer = page.hasMore
                             earlierTurnCount = page.turnsBefore
@@ -1072,6 +1082,8 @@ class MainActivity : ComponentActivity() {
                 taskStartedAt = now
                 hasNotifiedCompletionForCurrentRun = false
                 keepAliveManager.acquireWakeLock()
+            } else {
+                keepAliveManager.renewWakeLockIfNeeded()
             }
             if (phase != null) {
                 agentPhaseLabel = phase
@@ -1768,10 +1780,72 @@ class MainActivity : ComponentActivity() {
                     agentPhaseLabel = null
                 }
 
-                sseClient.listenAgentEvents(sessionId).collect { event ->
-                    // 会话切换兜底：切走之后，旧会话的事件一律丢弃（不往当前列表里写入）
-                    if (currentSession?.id != sessionId) return@collect
-                    when (event.type) {
+                val pendingTextDelta = StringBuilder()
+                val pendingDeltaMedia = mutableListOf<MediaAttachment>()
+                var deltaFlushJob: Job? = null
+                var lastDeltaFlushAt = 0L
+
+                fun applyBufferedDelta(chunk: String, mediaList: List<MediaAttachment>) {
+                    if (chunk.isEmpty() && mediaList.isEmpty()) return
+                    isAutoRetrying = false
+                    markAgentRunActive(phase = null, clearPhaseIfNull = true)
+                    // 落点按「在途消息身份」算，而不是「最后一条」：
+                    // 工具卡插到正文后面之后，属于同一条消息的增量仍应写回它的正文气泡。
+                    val target = StreamingMessageMerge.resolveDeltaIndex(messages, streamingMessageId)
+                    if (target >= 0) {
+                        val last = messages[target]
+                        messages[target] = last.copy(
+                            content = last.content + chunk,
+                            mediaList = if (mediaList.isNotEmpty()) {
+                                (last.mediaList + mediaList).distinctBy { "${it.kind}:${it.url ?: it.filePath ?: it.id}" }
+                            } else {
+                                last.mediaList
+                            },
+                            isStreaming = true,
+                            streamMessageId = last.streamMessageId ?: streamingMessageId
+                        )
+                    } else {
+                        settleStaleStreamingAgents()
+                        messages.add(
+                            ChatItem(
+                                role = MessageRole.AGENT,
+                                content = chunk,
+                                modelName = selectedModel.displayName,
+                                mediaList = mediaList,
+                                isStreaming = true,
+                                streamMessageId = streamingMessageId
+                            )
+                        )
+                    }
+                }
+
+                fun flushPendingDelta() {
+                    deltaFlushJob?.cancel()
+                    deltaFlushJob = null
+                    if (pendingTextDelta.isEmpty() && pendingDeltaMedia.isEmpty()) return
+                    val chunk = pendingTextDelta.toString()
+                    val media = if (pendingDeltaMedia.isEmpty()) emptyList() else pendingDeltaMedia.toList()
+                    pendingTextDelta.setLength(0)
+                    pendingDeltaMedia.clear()
+                    lastDeltaFlushAt = System.currentTimeMillis()
+                    if (currentSession?.id == sessionId) {
+                        applyBufferedDelta(chunk, media)
+                    }
+                }
+
+                try {
+                    sseClient.listenAgentEvents(sessionId)
+                        .catch { err ->
+                            android.util.Log.e("MainActivity", "SSE stream error for $sessionId", err)
+                            sseConnectionState = SseConnectionState.DISCONNECTED
+                        }
+                        .collect { event ->
+                            // 会话切换兜底：切走之后，旧会话的事件一律丢弃（不往当前列表里写入）
+                            if (currentSession?.id != sessionId) return@collect
+                            if (event.type !in SSE_TEXT_DELTA_EVENTS) {
+                                flushPendingDelta()
+                            }
+                            when (event.type) {
                         "connection_state" -> {
                             sseConnectionState = when (event.connectionState) {
                                 "CONNECTED" -> {
@@ -1883,31 +1957,19 @@ class MainActivity : ComponentActivity() {
                         "delta", "message", "text_delta", "content_block_delta", "assistant_delta" -> {
                             val chunk = event.effectiveText
                             if (chunk.isNotEmpty() || event.mediaList.isNotEmpty()) {
-                                isAutoRetrying = false
-                                markAgentRunActive(phase = null, clearPhaseIfNull = true)
-                                // 落点按「在途消息身份」算，而不是「最后一条」：
-                                // 工具卡插到正文后面之后，属于同一条消息的增量仍应写回它的正文气泡。
-                                val target = StreamingMessageMerge.resolveDeltaIndex(messages, streamingMessageId)
-                                if (target >= 0) {
-                                    val last = messages[target]
-                                    messages[target] = last.copy(
-                                        content = last.content + chunk,
-                                        mediaList = if (event.mediaList.isNotEmpty()) (last.mediaList + event.mediaList).distinctBy { "${it.kind}:${it.url ?: it.filePath ?: it.id}" } else last.mediaList,
-                                        isStreaming = true,
-                                        streamMessageId = last.streamMessageId ?: streamingMessageId
-                                    )
+                                val now = System.currentTimeMillis()
+                                if (pendingTextDelta.isEmpty() && pendingDeltaMedia.isEmpty() && now - lastDeltaFlushAt >= 40L) {
+                                    lastDeltaFlushAt = now
+                                    applyBufferedDelta(chunk, event.mediaList)
                                 } else {
-                                    settleStaleStreamingAgents()
-                                    messages.add(
-                                        ChatItem(
-                                            role = MessageRole.AGENT,
-                                            content = chunk,
-                                            modelName = selectedModel.displayName,
-                                            mediaList = event.mediaList,
-                                            isStreaming = true,
-                                            streamMessageId = streamingMessageId
-                                        )
-                                    )
+                                    if (chunk.isNotEmpty()) pendingTextDelta.append(chunk)
+                                    if (event.mediaList.isNotEmpty()) pendingDeltaMedia.addAll(event.mediaList)
+                                    if (deltaFlushJob == null) {
+                                        deltaFlushJob = launch {
+                                            kotlinx.coroutines.delay(40L)
+                                            flushPendingDelta()
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2308,6 +2370,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                } finally {
+                    flushPendingDelta()
+                }
             }
         }
 
@@ -2554,10 +2619,13 @@ class MainActivity : ComponentActivity() {
                 var pendingListRefresh = false
                 while (true) {
                     kotlinx.coroutines.delay(2_500L)
-                    val snap = apiClient.getRunningSessions().getOrNull()
+                    val runningRes = apiClient.getRunningSessions()
+                    val snap = runningRes.getOrNull()
                     if (snap == null) {
-                        // 旧版网关没有 /api/agent/running：退回全量列表
-                        loadSessions(silent = true)
+                        // 仅当旧版网关返回 404（无 /api/agent/running 接口）时才回退全量列表，避免断网/502 时高频拉取 303KB 全量会话
+                        if ((runningRes.exceptionOrNull() as? GatewayHttpException)?.code == 404) {
+                            loadSessions(silent = true)
+                        }
                         continue
                     }
                     applyRunningSnapshot(snap)
@@ -2746,20 +2814,9 @@ class MainActivity : ComponentActivity() {
                 GlobalSettingsScreen(
                     apiClient = apiClient,
                     models = dynamicCatalog.models,
-                    modelsLoadError = modelsLoadError,
                     skillsLoadError = skillsLoadError,
                     pluginsLoadError = pluginsLoadError,
-                    currentDefaultModelId = prefs.defaultModelId,
-                    currentDefaultProvider = prefs.defaultProvider,
                     currentDefaultThinkingLevel = ThinkingLevel.fromValue(prefs.defaultThinkingLevel),
-                    onSetDefaultModel = { model ->
-                        prefs.defaultModelId = model.id
-                        prefs.defaultProvider = model.provider
-                        currentDefaultModelId = model.id
-                        currentDefaultProvider = model.provider
-                        if (currentSession == null) selectedModel = model
-                        Toast.makeText(this@MainActivity, "已设为全局默认模型：${model.displayName}", Toast.LENGTH_SHORT).show()
-                    },
                     onSetDefaultThinkingLevel = { level ->
                         prefs.defaultThinkingLevel = level.value
                         if (currentSession == null) currentThinkingLevel = level
@@ -2773,90 +2830,6 @@ class MainActivity : ComponentActivity() {
                                 Toast.makeText(this@MainActivity, "已同步 ${catalog.models.size} 个模型", Toast.LENGTH_SHORT).show()
                             }.onFailure {
                                 loadCapabilitiesAndModels()
-                            }
-                        }
-                    },
-                    onSaveProviderApiKey = { provider, apiKey ->
-                        lifecycleScope.launch {
-                            apiClient.setProviderApiKey(provider, apiKey).onSuccess {
-                                Toast.makeText(this@MainActivity, "已保存 $provider API Key", Toast.LENGTH_SHORT).show()
-                                loadCapabilitiesAndModels()
-                            }.onFailure { err ->
-                                Toast.makeText(this@MainActivity, "保存失败：${err.message}", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
-                    onSaveCustomModel = { providerName, baseUrl, apiKey, apiType, modelId, modelName, contextWindow, maxTokens, reasoning, supportsVision ->
-                        // 立即在本地模型列表中乐观生效，同时同步至网关
-                        val updatedModel = ModelInfo(
-                            id = modelId,
-                            name = modelName.ifBlank { modelId },
-                            provider = providerName,
-                            supportsVision = supportsVision,
-                            supportsThinking = reasoning,
-                            contextWindow = contextWindow,
-                            maxTokens = maxTokens
-                        )
-                        val existingIdx = dynamicCatalog.models.indexOfFirst { it.provider == providerName && it.id == modelId }
-                        val updatedList = if (existingIdx >= 0) {
-                            dynamicCatalog.models.toMutableList().apply { set(existingIdx, updatedModel) }
-                        } else {
-                            dynamicCatalog.models + updatedModel
-                        }
-                        dynamicCatalog = dynamicCatalog.copy(models = updatedList)
-                        if (selectedModel.provider == providerName && selectedModel.id == modelId) {
-                            selectedModel = updatedModel
-                            tokenStats = tokenStats.copy(maxContextWindow = contextWindow)
-                        }
-
-                        lifecycleScope.launch {
-                            apiClient.upsertCustomProviderModel(
-                                providerName = providerName,
-                                baseUrlEndpoint = baseUrl,
-                                apiKey = apiKey,
-                                apiType = apiType,
-                                modelId = modelId,
-                                modelName = modelName,
-                                contextWindow = contextWindow,
-                                maxTokens = maxTokens,
-                                reasoning = reasoning,
-                                supportsVision = supportsVision
-                            ).onSuccess {
-                                Toast.makeText(this@MainActivity, "已保存模型配置：$modelId", Toast.LENGTH_SHORT).show()
-                                loadCapabilitiesAndModels()
-                            }.onFailure {
-                                Toast.makeText(this@MainActivity, "已更新本地模型配置：$modelId", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    },
-                    onDeleteModel = { providerName, modelId ->
-                        dynamicCatalog = dynamicCatalog.copy(
-                            models = dynamicCatalog.models.filterNot { it.provider == providerName && it.id == modelId }
-                        )
-                        lifecycleScope.launch {
-                            apiClient.deleteCustomModel(providerName, modelId).onSuccess {
-                                Toast.makeText(this@MainActivity, "已删除模型：$modelId", Toast.LENGTH_SHORT).show()
-                                loadCapabilitiesAndModels()
-                            }.onFailure { err ->
-                                // 已从手机本地列表移除，但网关未生效（模型会在下次同步时回来）
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "未同步到网关，$modelId 仍留在 PC 上：${err.message}",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    },
-                    onLoadModelsRawConfig = {
-                        apiClient.getModelsRawConfig().getOrNull()
-                    },
-                    onSaveModelsRawConfig = { rawJson ->
-                        lifecycleScope.launch {
-                            apiClient.saveModelsRawConfig(rawJson).onSuccess {
-                                Toast.makeText(this@MainActivity, "已保存 models.json 并刷新目录", Toast.LENGTH_SHORT).show()
-                                loadCapabilitiesAndModels()
-                            }.onFailure { err ->
-                                Toast.makeText(this@MainActivity, "保存 models.json 失败：${err.message}", Toast.LENGTH_LONG).show()
                             }
                         }
                     },

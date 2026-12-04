@@ -10,10 +10,13 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.MediaController
 import android.widget.VideoView
+import java.io.ByteArrayInputStream
 import com.pi.app.data.storage.FileDownloader
 import com.pi.app.network.AuthScope
 import com.pi.app.ui.files.FilePreviewDataSource
@@ -1057,7 +1060,12 @@ fun ChatScreen(
     // 大纲于是继续返回旧快照，表现为「工具跑完卡片还在转圈」；模型把正文回填给
     // 非尾部的 AGENT 气泡时同理，正文被缓存吃掉。直接重算的代价与流式期间相同
     // （那时尾部每个 token 都在变，旧 key 本来就每次失效），规则详见 [buildTurnOutlines]。
-    val allTurns = buildTurnOutlines(conversation, isAgentBusy)
+    val allTurns by remember(olderMessages, messages, isAgentBusy) {
+        derivedStateOf {
+            val currentConversation = if (olderMessages.isEmpty()) messages else olderMessages + messages
+            buildTurnOutlines(currentConversation, isAgentBusy)
+        }
+    }
 
     // 记录用户是否正在通过时间轴或手动上翻回看历史，避免后台轮询或流式输出强制拉回底部打断阅读
     //
@@ -4786,9 +4794,43 @@ internal fun DocxArtifactCard(
             factory = { ctx ->
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = false
+                    settings.domStorageEnabled = false
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
-                    setWebViewClient(WebViewClient())
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val uri = request?.url
+                            val scheme = uri?.scheme
+                            if (request?.isForMainFrame == true &&
+                                request.hasGesture() &&
+                                (scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true))
+                            ) {
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                            }
+                            return true
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val scheme = request?.url?.scheme?.lowercase()
+                            if (scheme == "data" || scheme == "about") return null
+                            return WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                403,
+                                "Forbidden",
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                    }
                     loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 }
             },

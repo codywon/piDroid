@@ -861,7 +861,11 @@ class PiApiClient(private val prefs: AppPreferences) {
         return dir
     }
 
-    private fun snapshotFile(sessionId: String): File = File(snapshotDir(), "$sessionId.json")
+    private fun snapshotCacheKey(sessionId: String): String =
+        MediaLoadPolicy.sha1Hex("${connectionKey()}\u0000$sessionId").take(16)
+
+    private fun snapshotFile(sessionId: String): File =
+        File(snapshotDir(), "${snapshotCacheKey(sessionId)}.json")
 
     /**
      * 把最近一次快照 body 落盘（同一会话 10s 内最多写一次；只保留最近 8 个会话）。
@@ -869,15 +873,16 @@ class PiApiClient(private val prefs: AppPreferences) {
      */
     private fun persistSessionSnapshot(sessionId: String, body: String) {
         if (body.length < 64) return
-        val lock = snapshotWriteLocks[(sessionId.hashCode() and Int.MAX_VALUE) % snapshotWriteLocks.size]
+        val cacheKey = snapshotCacheKey(sessionId)
+        val lock = snapshotWriteLocks[(cacheKey.hashCode() and Int.MAX_VALUE) % snapshotWriteLocks.size]
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val last = snapshotLastWriteAt[sessionId] ?: 0L
+            val last = snapshotLastWriteAt[cacheKey] ?: 0L
             if (now - last < 10_000L) return
             val written = runCatching {
                 val dir = snapshotDir()
                 val target = snapshotFile(sessionId)
-                val tmp = File(dir, "$sessionId.json.tmp")
+                val tmp = File(dir, "$cacheKey.json.tmp")
                 tmp.writeText(body)
                 if (!tmp.renameTo(target)) {
                     target.writeText(body)
@@ -891,7 +896,7 @@ class PiApiClient(private val prefs: AppPreferences) {
             }.isSuccess
             // 只有真的写成了才记时间戳：写失败也记的话，失败会被当成「刚写过」，
             // 接下来 10 秒内不再重试，离线启动就一直是空的。
-            if (written) snapshotLastWriteAt[sessionId] = now
+            if (written) snapshotLastWriteAt[cacheKey] = now
         }
     }
 
@@ -3992,151 +3997,6 @@ class PiApiClient(private val prefs: AppPreferences) {
     }
 
     /**
-     * 新增或编辑自定义模型与提供商配置 (GET & PUT /api/models-config + POST /api/models/refresh)
-     */
-    /**
-     * 新增或编辑模型与提供商配置 (1:1 严格对齐 pi-coding-agent / pi-web models.schema.json 规范)：
-     * - 当编辑内置/现有提供商的模型参数（未提供新的自定义 baseUrl 且该 provider 在 models.json 中无自定义 models 列表）时，
-     *   使用官方无损 `providers.<provider>.modelOverrides.<modelId>`，绝不写入单元素的 `models: [...]` 数组，防止清空同厂商其他模型或因缺少 baseUrl 导致 pi 校验失败！
-     * - 当编辑已有的自定义提供商模型（该 provider 在 models.json 中已有 baseUrl 与 models 数组）或新增自定义提供商模型时，
-     *   仅在原地增量更新/追加目标模型，100% 保留该提供商下其他模型以及所有其他提供商配置！
-     */
-    suspend fun upsertCustomProviderModel(
-        providerName: String,
-        baseUrlEndpoint: String,
-        apiKey: String,
-        apiType: String = "openai-completions",
-        modelId: String,
-        modelName: String,
-        contextWindow: Long = 128000L,
-        maxTokens: Long = 16384L,
-        reasoning: Boolean = true,
-        supportsVision: Boolean = false
-    ): Result<Boolean> = withContext(Dispatchers.IO) {
-        val pKeyInput = providerName.trim()
-        val mId = modelId.trim()
-        val cleanBaseUrl = baseUrlEndpoint.trim()
-        val cleanApiKey = apiKey.trim()
-        val cleanApiType = apiType.trim()
-
-        // 0. 立即持久化到本地覆盖配置表，确保无论是内置提供商模型还是自定义提供商模型，重进设置页都 100% 保持最新参数
-        prefs.saveModelOverride(
-            AppPreferences.StoredModelOverride(
-                provider = pKeyInput,
-                modelId = mId,
-                name = modelName.trim().ifBlank { mId },
-                baseUrl = cleanBaseUrl,
-                apiType = if (cleanBaseUrl.isNotBlank()) cleanApiType else "",
-                contextWindow = contextWindow,
-                maxTokens = maxTokens,
-                reasoning = reasoning,
-                supportsVision = supportsVision
-            )
-        )
-
-        val baseUrl = prefs.serverUrl
-        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
-        try {
-            // 1. 先安全读取当前 models.json 配置；若网关读取失败，绝不盲目用空对象覆盖服务端文件！
-            val fetched = fetchServerModelsConfigWithEnvelope(baseUrl, autoPushHeal = false)
-                ?: return@withContext Result.success(true) // 本地已保存覆盖，避免网络异常时覆盖服务端配置
-
-            val rootConfig = fetched.config
-            val providersObj = rootConfig.safeObject("providers")
-                ?: JsonObject().also { rootConfig.add("providers", it) }
-
-            // 大小写不敏感匹配已有 provider key，防止产生大小写重复节点
-            val actualProviderKey = providersObj.keySet().firstOrNull { it.equals(pKeyInput, ignoreCase = true) } ?: pKeyInput
-            val providerObj = providersObj.safeObject(actualProviderKey)
-                ?: JsonObject().also { providersObj.add(actualProviderKey, it) }
-
-            val existingBaseUrl = providerObj.safeString("baseUrl")?.trim() ?: ""
-            val hasExistingCustomModelsArray = providerObj.safeArray("models") != null && existingBaseUrl.isNotBlank()
-
-            if (cleanBaseUrl.isNotBlank()) {
-                providerObj.addProperty("baseUrl", cleanBaseUrl)
-            }
-            if (cleanApiKey.isNotBlank()) {
-                providerObj.addProperty("apiKey", cleanApiKey)
-            }
-            if (cleanApiType.isNotBlank() && cleanBaseUrl.isNotBlank()) {
-                providerObj.addProperty("api", cleanApiType)
-            }
-
-            val inputArr = JsonArray().apply {
-                add("text")
-                if (supportsVision) add("image")
-            }
-
-            val effectiveBaseUrl = cleanBaseUrl.ifBlank { existingBaseUrl }
-
-            if (hasExistingCustomModelsArray || cleanBaseUrl.isNotBlank()) {
-                // 场景 A：自定义提供商（拥有有效 baseUrl）— 在 models 数组中无损原地更新或追加该模型，保留所有其它模型与其它字段
-                if (!providerObj.has("api") && cleanApiType.isNotBlank()) {
-                    providerObj.addProperty("api", cleanApiType)
-                }
-                val modelsArr = providerObj.safeArray("models")
-                    ?: JsonArray().also { providerObj.add("models", it) }
-
-                var replaced = false
-                for (i in 0 until modelsArr.size()) {
-                    val elem = modelsArr.get(i)
-                    if (elem.isJsonObject && elem.asJsonObject.safeString("id").equals(mId, ignoreCase = true)) {
-                        val existingModelObj = elem.asJsonObject.deepCopy()
-                        existingModelObj.addProperty("id", mId)
-                        existingModelObj.addProperty("name", modelName.trim().ifBlank { mId })
-                        existingModelObj.addProperty("contextWindow", contextWindow)
-                        existingModelObj.addProperty("maxTokens", maxTokens)
-                        existingModelObj.addProperty("reasoning", reasoning)
-                        existingModelObj.add("input", inputArr)
-                        modelsArr.set(i, existingModelObj)
-                        replaced = true
-                        break
-                    }
-                }
-                if (!replaced) {
-                    val newModelObj = JsonObject().apply {
-                        addProperty("id", mId)
-                        addProperty("name", modelName.trim().ifBlank { mId })
-                        addProperty("contextWindow", contextWindow)
-                        addProperty("maxTokens", maxTokens)
-                        addProperty("reasoning", reasoning)
-                        add("input", inputArr)
-                    }
-                    modelsArr.add(newModelObj)
-                }
-            } else if (effectiveBaseUrl.isBlank()) {
-                // 场景 B：内置提供商（如 google / gemini / anthropic / openai 等，在 models.json 中无自定义 baseUrl）
-                // 严格使用 pi-coding-agent 的 `modelOverrides` 机制覆盖该模型参数，绝不写入 `models` 数组！
-                val overridesObj = providerObj.safeObject("modelOverrides")
-                    ?: JsonObject().also { providerObj.add("modelOverrides", it) }
-                val actualModelKey = overridesObj.keySet().firstOrNull { it.equals(mId, ignoreCase = true) } ?: mId
-                val ovModelObj = overridesObj.safeObject(actualModelKey)
-                    ?: JsonObject().also { overridesObj.add(actualModelKey, it) }
-                ovModelObj.addProperty("name", modelName.trim().ifBlank { mId })
-                ovModelObj.addProperty("contextWindow", contextWindow)
-                ovModelObj.addProperty("maxTokens", maxTokens)
-                ovModelObj.addProperty("reasoning", reasoning)
-                ovModelObj.add("input", inputArr)
-            }
-
-            // 写入前再次执行自愈校验，确保生成 100% 合法的 models.json
-            sanitizeAndHealModelsConfig(rootConfig)
-
-            val saved = putModelsConfigToServer(baseUrl, rootConfig)
-            if (saved.isFailure) {
-                return@withContext Result.failure(
-                    IOException("保存模型配置失败：${saved.exceptionOrNull()?.message ?: "未知错误"}")
-                )
-            }
-
-            Result.success(true)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /**
      * 切换技能启用/禁用状态 (PATCH /api/skills)
      */
     suspend fun toggleSkillOnServer(filePath: String?, disableModelInvocation: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -4856,96 +4716,6 @@ data class CatalogPreset(
                     )
                 )
             }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun getModelsRawConfig(): Result<String> = withContext(Dispatchers.IO) {
-        val baseUrl = prefs.serverUrl
-        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
-        try {
-            val fetched = fetchServerModelsConfigWithEnvelope(baseUrl, autoPushHeal = true)
-                ?: return@withContext Result.failure(IOException("读取 models.json 失败"))
-            val pretty = com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(fetched.config)
-            Result.success(pretty)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * 保存网关 models.json 原始配置 JSON (PUT /api/models-config)
-     */
-    suspend fun saveModelsRawConfig(rawJson: String): Result<Boolean> = withContext(Dispatchers.IO) {
-        val baseUrl = prefs.serverUrl
-        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
-        try {
-            val configObj = JsonParser.parseString(rawJson).asSafeObject()
-                ?: return@withContext Result.failure(IllegalArgumentException("models.json 必须是 JSON 对象"))
-            sanitizeAndHealModelsConfig(configObj)
-            val saved = putModelsConfigToServer(baseUrl, configObj)
-            if (saved.isFailure) {
-                return@withContext Result.failure(
-                    IOException("保存 models.json 失败：${saved.exceptionOrNull()?.message ?: "未知错误"}")
-                )
-            }
-            writeThroughLocalConfig(baseUrl, configObj)
-            Result.success(true)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * 从 models.json 中删除指定自定义模型或重置该模型的参数覆盖 (GET & PUT /api/models-config)
-     */
-    suspend fun deleteCustomModel(providerName: String, modelId: String): Result<Boolean> = withContext(Dispatchers.IO) {
-        prefs.removeModelOverride(providerName, modelId)
-        val baseUrl = prefs.serverUrl
-        if (baseUrl.isBlank()) return@withContext Result.success(true)
-        try {
-            val fetched = fetchServerModelsConfigWithEnvelope(baseUrl, autoPushHeal = false)
-                ?: return@withContext Result.failure(IOException("读取网关 models.json 失败，删除未生效"))
-            val rootConfig = fetched.config
-            rootConfig.safeObject("providers")?.let { providersObj ->
-                val pKey = providersObj.keySet().firstOrNull { it.equals(providerName.trim(), ignoreCase = true) }
-                val pObj = pKey?.let { providersObj.safeObject(it) }
-                if (pKey != null && pObj != null) {
-                    pObj.safeArray("models")?.let { arr ->
-                        val newArr = JsonArray()
-                        for (item in arr) {
-                            if (item.isJsonObject && item.asJsonObject.safeString("id").equals(modelId.trim(), ignoreCase = true)) {
-                                continue
-                            }
-                            newArr.add(item)
-                        }
-                        if (newArr.size() > 0) {
-                            pObj.add("models", newArr)
-                        } else {
-                            pObj.remove("models")
-                        }
-                    }
-                    pObj.safeObject("modelOverrides")?.let { ovObj ->
-                        val mKey = ovObj.keySet().firstOrNull { it.equals(modelId.trim(), ignoreCase = true) }
-                        if (mKey != null) ovObj.remove(mKey)
-                        if (ovObj.size() == 0) pObj.remove("modelOverrides")
-                    }
-                    if (pObj.size() == 0) {
-                        providersObj.remove(pKey)
-                    }
-                }
-            }
-            sanitizeAndHealModelsConfig(rootConfig)
-            val saved = putModelsConfigToServer(baseUrl, rootConfig)
-            // 服务端没写成功就不能报成功：否则界面显示「已删除」，下次同步模型又回来了
-            if (saved.isFailure) {
-                return@withContext Result.failure(
-                    IOException("网关上删除未生效，本地缓存未改动：${saved.exceptionOrNull()?.message ?: "未知错误"}")
-                )
-            }
-            writeThroughLocalConfig(baseUrl, rootConfig)
-            Result.success(true)
         } catch (e: Exception) {
             Result.failure(e)
         }

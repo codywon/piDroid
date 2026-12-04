@@ -88,4 +88,13 @@ class MarkdownNormalizerAndBoldTest {
         assertEquals("**点击链接**", wrappedText.substring(rep.matchStart, rep.matchEnd))
         assertEquals("点击链接", wrappedText.substring(rep.innerStart, rep.innerEnd))
     }
+
+    @Test
+    fun `normalize preserves double asterisks inside inline code and four-asterisk hr`() {
+        val inline = "使用 `**` 表示幂运算"
+        assertEquals(inline, CjkMarkdownNormalizer.normalize(inline))
+
+        val hr = "第一段\n\n****\n\n第二段"
+        assertEquals(hr, CjkMarkdownNormalizer.normalize(hr))
+    }
 }

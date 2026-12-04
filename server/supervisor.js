@@ -34,6 +34,13 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const { redactLine } = require('./crash-forensics');
 const { PIWEB_ONLY_RESTARTS_BEFORE_FULL, planRecovery, shouldIgnoreDownProbe } = require('./recovery-plan');
+const {
+  parseNetstatPid,
+  parsePosixPortPid,
+  portOwnerPid,
+  killProcessTree,
+  rotateFileIfOversized,
+} = require('./startup-probe');
 
 const SERVER_DIR = __dirname;
 const STATE_DIR = path.join(SERVER_DIR, 'logs');
@@ -76,10 +83,12 @@ const WATCHDOG_TASKNAME = 'piDroid Stack Watchdog';
 
 fs.mkdirSync(STATE_DIR, { recursive: true });
 
+let stackLogWrites = 0;
 function log(message) {
   const line = `[${new Date().toISOString()}] ${message}`;
   console.log(line);
   try {
+    if ((stackLogWrites++ % 200) === 0) rotateFileIfOversized(STACK_LOG);
     fs.appendFileSync(STACK_LOG, line + '\n');
   } catch (e) {
     /* 日志写不进去不该拖垮守护 */
@@ -148,6 +157,7 @@ function probe(url, headers = {}) {
 }
 
 /** 每次探活一行，便于事后把「卡顿时间点」和网关的 upstream-latency.log 对齐。 */
+let probeLogWrites = 0;
 function recordProbe(piweb, gateway) {
   const line = [
     new Date().toISOString(),
@@ -157,6 +167,7 @@ function recordProbe(piweb, gateway) {
     gateway.ms
   ].join(',');
   try {
+    if ((probeLogWrites++ % 200) === 0) rotateFileIfOversized(PROBE_LATENCY_LOG);
     fs.appendFileSync(PROBE_LATENCY_LOG, line + '\n');
   } catch (e) {
     /* 日志写不进去不该拖垮守护 */
@@ -168,53 +179,6 @@ function stackHealth() {
     probe(`http://127.0.0.1:${PIWEB_PORT}${PIWEB_HEALTH_PATH}`),
     probe(`http://127.0.0.1:${GATEWAY_PORT}/api/ping`, authHeaders())
   ]);
-}
-
-function parseNetstatPid(stdout, port) {
-  if (!stdout) return null;
-  const suffix = `:${Number(port)}`;
-  for (const rawLine of String(stdout).split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const parts = line.split(/\s+/);
-    if (parts.length < 5) continue;
-    if (parts[0].toUpperCase() !== 'TCP') continue;
-    if (parts[3].toUpperCase() !== 'LISTENING') continue;
-    if (!parts[1].endsWith(suffix)) continue;
-    const pid = Number(parts[parts.length - 1]);
-    if (Number.isInteger(pid) && pid > 0) return pid;
-  }
-  return null;
-}
-
-function parsePosixPortPid(lsofOut, ssOut) {
-  if (lsofOut) {
-    const pid = Number(String(lsofOut).trim().split(/\s+/)[0]);
-    if (Number.isInteger(pid) && pid > 0) return pid;
-  }
-  if (ssOut) {
-    const m = String(ssOut).match(/pid=(\d+)/);
-    if (m) {
-      const pid = Number(m[1]);
-      if (Number.isInteger(pid) && pid > 0) return pid;
-    }
-  }
-  return null;
-}
-
-/** 端口占用者 PID（Windows 用 netstat -ano 兼容 IPv4 与 IPv6 [::]:port；POSIX 用 lsof/ss）。 */
-function portOwnerPid(port) {
-  const portNum = Number(port);
-  if (!Number.isInteger(portNum) || portNum <= 0) return null;
-  if (process.platform === 'win32') {
-    const r = spawnSync('netstat', ['-ano'], { encoding: 'utf8', windowsHide: true });
-    return parseNetstatPid(r.stdout, portNum);
-  }
-  const lsof = spawnSync('lsof', ['-nP', `-iTCP:${portNum}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' });
-  const fromLsof = !lsof.error ? parsePosixPortPid(lsof.stdout, '') : null;
-  if (fromLsof) return fromLsof;
-  const ss = spawnSync('ss', ['-tlnp', `sport = :${portNum}`], { encoding: 'utf8' });
-  return !ss.error ? parsePosixPortPid('', ss.stdout) : null;
 }
 
 /** 单进程 RSS（MB），用 tasklist 免得再拉一个 PowerShell 起来。 */
@@ -245,21 +209,7 @@ function processRssMb(pid) {
 function killTree(pid, why) {
   if (!pid) return;
   log(`kill tree pid=${pid} (${why})`);
-  if (process.platform === 'win32') {
-    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf8', windowsHide: true });
-    if (r.error) {
-      log(`kill tree pid=${pid} spawn error: ${r.error.message}`);
-    } else if (r.status !== 0) {
-      const detail = `${r.stderr || ''}${r.stdout || ''}`.trim();
-      if (detail) log(`kill tree pid=${pid} exited=${r.status}: ${detail}`);
-    }
-  } else {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      try { process.kill(pid, 'SIGTERM'); } catch {}
-    }
-  }
+  killProcessTree(pid, { log });
 }
 
 async function waitForPortsFree(ports, maxWaitMs = 4000, pollMs = 150) {
@@ -314,11 +264,13 @@ class Supervisor {
       this.restartTimer = null;
     }
     // launcher.js 自己会拉起 pi-web / 网关 / frp / cloudflared，并且 pi-web 退出后自己重启。
+    rotateFileIfOversized(STACK_LOG);
     const out = fs.openSync(STACK_LOG, 'a');
     try {
       this.child = spawn(process.execPath, ['--no-deprecation', LAUNCHER], {
         cwd: SERVER_DIR,
         stdio: ['ignore', out, out],
+        detached: process.platform !== 'win32',
         env: {
           ...process.env,
           GATEWAY_PORT: String(GATEWAY_PORT),
@@ -463,6 +415,7 @@ class Supervisor {
   }
 
   sampleRss() {
+    if (this.stopping) return;
     const pid = this.deps.portOwnerPid(PIWEB_PORT);
     if (!pid) return;
     const mb = processRssMb(pid);
@@ -472,7 +425,7 @@ class Supervisor {
     this.deps.recordDeath({ kind: 'rss-recycle', rssMb: mb, thresholdMb: RSS_RECYCLE_MB, childPid: this.child && this.child.pid });
     this.deps.log(`pi-web RSS ${mb} MB >= ${RSS_RECYCLE_MB} MB, recycling whole stack`);
     if (this.child) this.deps.killTree(this.child.pid, 'rss recycle');
-    else this.deps.killTree(this.deps.portOwnerPid(PIWEB_PORT), 'rss recycle (unmanaged)');
+    else this.deps.killTree(pid, 'rss recycle (unmanaged)');
   }
 
   run() {
@@ -521,6 +474,10 @@ class Supervisor {
       if (this.rssTimer.unref) this.rssTimer.unref();
       // unref 过的 interval 会让事件循环空转退出，得留一个真句柄
       this.keepalive = setInterval(() => {}, 1 << 30);
+    }).catch((err) => {
+      log(`supervisor startup failed: ${err && err.stack ? err.stack : String(err)}`);
+      try { fs.unlinkSync(SUPERVISOR_PID_FILE); } catch {}
+      process.exitCode = 1;
     });
   }
 }

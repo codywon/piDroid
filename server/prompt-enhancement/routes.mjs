@@ -22,8 +22,9 @@ const CODE_TO_STATUS = {
 
 /** token 只用于分桶，绝不回显或落盘。 */
 export function subjectFromAuthorization(authorization) {
-  const raw = typeof authorization === 'string' ? authorization : '';
-  return createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const raw = typeof authorization === 'string' ? authorization.trim() : '';
+  const token = raw.replace(/^Bearer\s+/i, '').trim();
+  return createHash('sha256').update(token).digest('hex').slice(0, 16);
 }
 
 /**

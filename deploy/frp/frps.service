@@ -10,6 +10,16 @@ ExecStart=/opt/frp/start-frps.sh
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+RuntimeDirectory=frp
+RuntimeDirectoryMode=0700
+ReadWritePaths=/run/frp /opt/frp
+# 若需降权运行，可建系统用户 frp（并将 /opt/frp/frps.log 授权给 frp）后配置：
+#   User=frp
+#   Group=frp
+# （若 nginx 在容器内且需探测 docker socket，可改为 ExecStartPre=+/opt/frp/start-frps-config.sh 与 User=frp）
 # 停止时先 SIGTERM 让 frps 收尾，超时再 KILL
 KillMode=mixed
 TimeoutStopSec=10

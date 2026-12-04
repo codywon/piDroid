@@ -4,7 +4,15 @@ import com.pi.app.data.storage.AppPreferences
 import okhttp3.Interceptor
 import okhttp3.Response
 
-class AuthInterceptor(private val prefs: AppPreferences) : Interceptor {
+class AuthInterceptor(
+    private val serverUrlProvider: () -> String,
+    private val tokenProvider: () -> String
+) : Interceptor {
+    constructor(prefs: AppPreferences) : this(
+        serverUrlProvider = { prefs.serverUrl },
+        tokenProvider = { prefs.authToken }
+    )
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
 
@@ -17,7 +25,7 @@ class AuthInterceptor(private val prefs: AppPreferences) : Interceptor {
             return classify(chain.proceed(originalRequest), usedStoredToken = false)
         }
 
-        val token = prefs.authToken.trim()
+        val token = tokenProvider().trim()
         if (token.isEmpty()) {
             return chain.proceed(originalRequest)
         }
@@ -26,7 +34,7 @@ class AuthInterceptor(private val prefs: AppPreferences) : Interceptor {
         // 直连（`https://skills.sh/api/search`）用的就是它。无条件附加等于把伴侣 PC 的
         // 全权凭据交给第三方；而且外站的 401 还会被 [classify] 误判成「网关收回了密钥」，
         // 反过来弹窗逼用户重新扫码。判定逻辑见 [AuthScope]。
-        if (!AuthScope.shouldAttachToken(prefs.serverUrl, originalRequest.url.toString())) {
+        if (!AuthScope.shouldAttachToken(serverUrlProvider(), originalRequest.url.toString())) {
             return chain.proceed(originalRequest)
         }
 
@@ -35,7 +43,7 @@ class AuthInterceptor(private val prefs: AppPreferences) : Interceptor {
 
         val response = chain.proceed(requestBuilder.build())
         // 请求飞行期间用户可能点了「断开连接」清空 prefs：那种情况下这个 401 与手里的值无关
-        return classify(response, usedStoredToken = prefs.authToken.trim() == token)
+        return classify(response, usedStoredToken = tokenProvider().trim() == token)
     }
 
     /**
@@ -48,7 +56,7 @@ class AuthInterceptor(private val prefs: AppPreferences) : Interceptor {
      */
     private fun classify(response: Response, usedStoredToken: Boolean): Response {
         // 跨源重定向后的外站 401/200（例如网关 302 到第三方页）绝不得污染本地网关密钥状态
-        if (!AuthScope.shouldAttachToken(prefs.serverUrl, response.request.url.toString())) {
+        if (!AuthScope.shouldAttachToken(serverUrlProvider(), response.request.url.toString())) {
             return response
         }
         AuthRejectionSignal.apply(

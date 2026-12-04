@@ -75,7 +75,7 @@ object BranchTreeTopology {
 
     private fun startFrame(el: JsonElement?): MutableParseFrame? {
         val obj = el?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-        val entry = obj.getAsJsonObject("entry") ?: return null
+        val entry = obj.get("entry")?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
         val id = entry.get("id")?.takeIf { !it.isJsonNull }?.asString ?: return null
         val parentId = entry.get("parentId")?.takeIf { !it.isJsonNull }?.asString
         val type = entry.get("type")?.takeIf { !it.isJsonNull }?.asString ?: "message"
@@ -88,7 +88,7 @@ object BranchTreeTopology {
 
         var role: String? = null
         var previewText = ""
-        val previewObj = obj.getAsJsonObject("branchPreview")
+        val previewObj = obj.get("branchPreview")?.takeIf { it.isJsonObject }?.asJsonObject
         if (previewObj != null) {
             role = previewObj.get("role")?.takeIf { !it.isJsonNull }?.asString
             previewText = previewObj.get("text")?.takeIf { !it.isJsonNull }?.asString ?: ""

@@ -52,8 +52,12 @@ if [ -z "${GW:-}" ] || [ "${GW}" = "<no value>" ]; then
 fi
 
 mkdir -p "$(dirname "$RUNTIME_CONFIG")"
-cp "$FRPS_CONFIG" "$RUNTIME_CONFIG"
-printf '\n# 由 start-frps.sh 在启动时注入，请勿手工修改\nproxyBindAddr = "%s"\n' "$GW" >> "$RUNTIME_CONFIG"
+umask 077
+{
+  printf '# 由 start-frps.sh 在启动时注入，请勿手工修改\nproxyBindAddr = "%s"\n\n' "$GW"
+  cat "$FRPS_CONFIG"
+} > "$RUNTIME_CONFIG"
+chmod 600 "$RUNTIME_CONFIG"
 
 echo "[frps-wrapper] config=${FRPS_CONFIG} -> ${RUNTIME_CONFIG}"
 echo "[frps-wrapper] proxy-bind-addr = ${GW}"

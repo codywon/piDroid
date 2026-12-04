@@ -22,7 +22,8 @@ log.to = "/opt/frp/frps.log"
 log.level = "info"
 log.maxDays = 7
 
-# 客户端复用连接，减少弱网下的握手次数
+# 客户端复用连接，减少弱网下的握手次数，并强制 TLS 防止 token 与明文流量降级
+transport.tls.force = true
 transport.maxPoolCount = 20
 transport.tcpKeepAlive = 7200
 transport.heartbeatTimeout = 30
