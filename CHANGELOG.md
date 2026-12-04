@@ -3,6 +3,9 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.63] - 2026-12-05
+> 2.0.62 因单元测试 `AuthInterceptorTest` 引用了 Android compileSdk 类路径缺失的 `com.sun.net.httpserver.HttpServer` 未产出安装包，本版本修复该单测依赖并完整发布安全加固、性能优化与代码精简改动。
+- **单测编译修复**：`AuthInterceptorTest` 改用标准库 `java.net.ServerSocket` 模拟跨源跳转与 401 鉴权隔离测试，消除对 `com.sun.net.httpserver` 的依赖。
 ## [2.0.62] - 2026-12-05
 ### 🛡️ 安全与部署加固
 - **FRP 服务端安全基线**：`deploy/frp` 启用 `transport.tls.force = true`，`frps.service` 加固 `ProtectSystem=strict` / `NoNewPrivileges=true` / `PrivateTmp=true` 并配置 `RuntimeDirectory=frp`（`0700`），`start-frps.sh` 改以 `umask 077` / `0600` 将 `proxyBindAddr` 前置于运行期配置头部。
