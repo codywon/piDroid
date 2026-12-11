@@ -2132,6 +2132,46 @@ fun GlobalModelsConfigTab(
                             isMonospace = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+
+                        // pi-web 0.22.0：采样参数直接合并进每次请求 body（未设置就别写键）；
+                        // 必须是 JSON 对象，不是对象时 pi 会整份 models.json 读不出来，保存前会被拦下。
+                        val samplingError = com.pi.app.data.model.SamplingParamsFields.validate(currentModel.samplingParamsText)
+                        ModelInputField(
+                            value = currentModel.samplingParamsText,
+                            onValueChange = { str -> updateCurrentModel { it.copy(samplingParamsText = str) } },
+                            label = "采样参数 samplingParams（JSON 对象，可留空）",
+                            placeholder = "{\"temperature\":0.2}",
+                            singleLine = false,
+                            isMonospace = true,
+                            height = 64.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (samplingError != null) {
+                            Text(
+                                text = "采样参数：$samplingError",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        val samplingByLevelError =
+                            com.pi.app.data.model.SamplingParamsFields.validate(currentModel.samplingParamsByLevelText)
+                        ModelInputField(
+                            value = currentModel.samplingParamsByLevelText,
+                            onValueChange = { str -> updateCurrentModel { it.copy(samplingParamsByLevelText = str) } },
+                            label = "分思考档位覆盖 samplingParamsByThinkingLevel（JSON 对象，可留空）",
+                            placeholder = "{\"high\":{\"temperature\":0.7}}",
+                            singleLine = false,
+                            isMonospace = true,
+                            height = 64.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (samplingByLevelError != null) {
+                            Text(
+                                text = "分档位采样参数：$samplingByLevelError",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
 

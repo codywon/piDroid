@@ -160,6 +160,11 @@ object ModelConfigUiFormatters {
             if (!seenIds.add(lowerKey)) {
                 return "提供商 ${provider.name} 中存在重复的模型标识: $trimmedId"
             }
+            // pi-web 0.22.0：采样参数必须是 JSON 对象，不是对象时 pi 会整份 models.json 读不出来，
+            // 所以在这里拦住（上游 `validateSamplingParams()` 同样的语义）。
+            com.pi.app.data.model.SamplingParamsFields
+                .validateAll(model.samplingParamsText, model.samplingParamsByLevelText)
+                ?.let { return "模型 $trimmedId 的采样参数不合法：$it" }
         }
         return null
     }
