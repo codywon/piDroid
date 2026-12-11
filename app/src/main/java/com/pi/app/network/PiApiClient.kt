@@ -2397,6 +2397,39 @@ class PiApiClient(private val prefs: AppPreferences) {
         }
     }
 
+    /**
+     * 点名一个目录的列表（`GET /api/file-index/browse?cwd=&path=`，pi-web 0.22.0）。
+     *
+     * 和 `searchFileIndex` 的分工：`searchFileIndex` 过滤的是项目的文件**索引**；
+     * 用户直接敲 `../shared` 这类路径时，索引里根本没有那些文件，要走这个路由去列真实目录。
+     * `path` 原样传字面量（`../x`、`D:/x`），服务端按 `cwd` 解析。
+     */
+    suspend fun browseFilePathIndex(cwd: String, path: String): Result<PathListing> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        if (cwd.isBlank()) return@withContext Result.failure(Exception("缺少工作目录"))
+        try {
+            val encCwd = URLEncoder.encode(cwd, "UTF-8")
+            val encPath = URLEncoder.encode(path, "UTF-8")
+            val req = Request.Builder()
+                .url("$baseUrl/api/file-index/browse?cwd=$encCwd&path=$encPath")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: "{}"
+                if (!resp.isSuccessful) {
+                    val err = FileListParsing.parseError(body) ?: "HTTP ${resp.code}"
+                    return@withContext Result.failure(IOException(err))
+                }
+                val listing = FileListParsing.parsePathListing(body)
+                    ?: return@withContext Result.failure(IOException("browse 响应格式异常"))
+                Result.success(listing)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     /** 文件文本内容：GET /api/files/<绝对路径>?type=read → {content} */
     suspend fun getFileText(absPath: String, sessionId: String? = null): Result<String> =
         getFileTextChunk(absPath, 0L, sessionId).map { it.content }
@@ -2462,7 +2495,8 @@ class PiApiClient(private val prefs: AppPreferences) {
                             truncated = root.safeBoolean("truncated") ?: false,
                             size = root.safeLong("size") ?: 0L,
                             binary = isBinary,
-                            mtime = mtime
+                            mtime = mtime,
+                            edit = FileTextEditContract.editOf(root)
                         )
                     )
                 }
@@ -2470,6 +2504,40 @@ class PiApiClient(private val prefs: AppPreferences) {
                 Result.failure(e)
             }
         }
+
+    /**
+     * 就地保存一个已存在的文本文件（`POST /api/files/<path>?type=write`，pi-web 0.21.0 / ADR 0009）。
+     *
+     * `base` 是读取时拿到的 sha256；服务端在 pi 的逐文件写队列里再比一次，不一致回 409
+     * （文件已在磁盘上被改动，例如模型刚 edit 过），手机端不会悄悄覆盖。成功时返回新的 sha256，
+     * 连续编辑不必重新拉全文。
+     */
+    suspend fun saveFileText(
+        absPath: String,
+        text: String,
+        base: String,
+        sessionId: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val baseUrl = prefs.serverUrl
+        if (baseUrl.isBlank()) return@withContext Result.failure(Exception("未配置网关地址"))
+        try {
+            val payload = FileTextEditContract.payload(text, base)
+            val req = Request.Builder()
+                .url(fileApiUrl(absPath, "write", sessionId))
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string()
+                if (resp.isSuccessful) {
+                    Result.success(FileTextEditContract.savedSha(body) ?: base)
+                } else {
+                    Result.failure(IOException(FileTextEditContract.errorMessage(body, resp.code)))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     /**
      * 文件 API 的绝对 URL。媒体播放器（MediaPlayer / VideoView）自己发请求，
@@ -3998,21 +4066,26 @@ class PiApiClient(private val prefs: AppPreferences) {
 
     /**
      * 切换技能启用/禁用状态 (PATCH /api/skills)
+     *
+     * pi-web 0.22.0 起必须带 `cwd`（见 [SkillToggleContract]），否则服务端 400 `cwd required`。
      */
-    suspend fun toggleSkillOnServer(filePath: String?, disableModelInvocation: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
+    suspend fun toggleSkillOnServer(
+        filePath: String?,
+        disableModelInvocation: Boolean,
+        cwd: String = ""
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         val baseUrl = prefs.serverUrl
         if (baseUrl.isBlank() || filePath.isNullOrBlank()) return@withContext Result.success(true)
         try {
-            val payload = mapOf(
-                "filePath" to filePath,
-                "disableModelInvocation" to disableModelInvocation
-            )
+            val payload = SkillToggleContract.payload(filePath, disableModelInvocation, sanitizeCwd(cwd))
             val req = Request.Builder()
                 .url("$baseUrl/api/skills")
                 .patch(gson.toJson(payload).toRequestBody(jsonMediaType))
                 .build()
             client.newCall(req).execute().use { resp ->
-                Result.success(resp.isSuccessful)
+                val body = resp.body?.string()
+                if (resp.isSuccessful) Result.success(true)
+                else Result.failure(IOException(SkillToggleContract.errorMessage(body, resp.code)))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -4023,20 +4096,23 @@ class PiApiClient(private val prefs: AppPreferences) {
      * 批量切换技能启用/禁用状态 (PATCH /api/skills)
      * 支持项目或全局技能一键批量对模型可见/隐藏
      */
-    suspend fun toggleSkillsBatchOnServer(filePaths: List<String>, disableModelInvocation: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
+    suspend fun toggleSkillsBatchOnServer(
+        filePaths: List<String>,
+        disableModelInvocation: Boolean,
+        cwd: String = ""
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         val baseUrl = prefs.serverUrl
-        if (baseUrl.isBlank() || filePaths.isEmpty()) return@withContext Result.success(true)
+        if (baseUrl.isBlank() || filePaths.isEmpty()) return@withContext Result.success(emptyList())
         try {
-            val payload = mapOf(
-                "filePaths" to filePaths,
-                "disableModelInvocation" to disableModelInvocation
-            )
+            val payload = SkillToggleContract.batchPayload(filePaths, disableModelInvocation, sanitizeCwd(cwd))
             val req = Request.Builder()
                 .url("$baseUrl/api/skills")
                 .patch(gson.toJson(payload).toRequestBody(jsonMediaType))
                 .build()
             client.newCall(req).execute().use { resp ->
-                Result.success(resp.isSuccessful)
+                val body = resp.body?.string()
+                if (resp.isSuccessful) Result.success(SkillToggleContract.readOnlyPaths(body))
+                else Result.failure(IOException(SkillToggleContract.errorMessage(body, resp.code)))
             }
         } catch (e: Exception) {
             Result.failure(e)

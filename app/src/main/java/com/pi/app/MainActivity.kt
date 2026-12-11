@@ -728,6 +728,8 @@ class MainActivity : ComponentActivity() {
                         activeWorktreesResult = res
                     }
                 }.onFailure { err ->
+                    // pi-web 0.22.0：检出已被删除的目录不再回退到仓库根，而是 400 `cwd-missing`，
+                    // 服务端文案已经写明哪个目录没了，直接透出比「加载失败」有用。
                     Toast.makeText(this@MainActivity, "加载 Worktree 失败：${err.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2836,30 +2838,52 @@ class MainActivity : ComponentActivity() {
                     skills = skills,
                     currentProject = currentProject,
                     onToggleSkill = { skill, enabled ->
+                        val previous = skills
                         skills = skills.map { if (it.name == skill.name) it.copy(enabled = enabled, disableModelInvocation = !enabled) else it }
                         lifecycleScope.launch {
-                            apiClient.toggleSkillOnServer(skill.filePath, disableModelInvocation = !enabled).onSuccess {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    if (enabled) "已开启模型调用：${skill.name}" else "已对模型隐藏（仍可手动调用）：${skill.name}",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
+                            apiClient.toggleSkillOnServer(skill.filePath, disableModelInvocation = !enabled, cwd = currentProject)
+                                .onSuccess {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (enabled) "已开启模型调用：${skill.name}" else "已对模型隐藏（仍可手动调用）：${skill.name}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                .onFailure { err ->
+                                    // 服务端拒绝（旧网关 404 / 文件不可写 / cwd 不在允许范围）就别留在假状态上
+                                    skills = previous
+                                    Toast.makeText(this@MainActivity, "切换失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
                         }
                     },
                     onToggleSkillsBatch = { skillList, enabled ->
                         val filePaths = skillList.mapNotNull { it.filePath }
                         val names = skillList.map { it.name }.toSet()
+                        val previous = skills
                         skills = skills.map { if (names.contains(it.name)) it.copy(enabled = enabled, disableModelInvocation = !enabled) else it }
                         lifecycleScope.launch {
-                            apiClient.toggleSkillsBatchOnServer(filePaths, disableModelInvocation = !enabled).onSuccess {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    if (enabled) "已开启 ${skillList.size} 项技能" else "已对模型隐藏 ${skillList.size} 项技能",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                loadCapabilitiesAndModels()
-                            }
+                            apiClient.toggleSkillsBatchOnServer(filePaths, disableModelInvocation = !enabled, cwd = currentProject)
+                                .onSuccess { readOnlyPaths ->
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (enabled) "已开启 ${skillList.size} 项技能" else "已对模型隐藏 ${skillList.size} 项技能",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    // pi-web 0.22.0：逐条报错，不可写的文件只提示，其余已生效
+                                    if (readOnlyPaths.isNotEmpty()) {
+                                        val names = readOnlyPaths.map { it.substringAfterLast('/').substringAfterLast('\\') }
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "${names.joinToString("、")} 所在位置不可写，跳过",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    loadCapabilitiesAndModels()
+                                }
+                                .onFailure { err ->
+                                    skills = previous
+                                    Toast.makeText(this@MainActivity, "批量切换失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
                         }
                     },
                     onRefreshSkills = {
@@ -4138,6 +4162,10 @@ class MainActivity : ComponentActivity() {
                     onSearchFiles = { dir, q ->
                         apiClient.searchFileIndex(dir, q)
                     },
+                    // pi-web 0.22.0：搜索框里敲的是路径（`../x`、`D:/x`）时列真实目录
+                    onBrowsePath = { cwd, path ->
+                        apiClient.browseFilePathIndex(cwd, path)
+                    },
                     onLoadGitStatus = { dir ->
                         apiClient.getGitStatus(dir)
                     },
@@ -4146,6 +4174,10 @@ class MainActivity : ComponentActivity() {
                     },
                     onLoadFileTextChunk = { path, offset ->
                         apiClient.getFileTextChunk(path, offset)
+                    },
+                    // pi-web 0.21.0 就地编辑（ADR 0009）：base 是打开时的 sha256，磁盘被改过就 409
+                    onSaveFileText = { path, text, base ->
+                        apiClient.saveFileText(path, text, base)
                     },
                     onLoadFilePreviewHtml = { path ->
                         apiClient.getFilePreviewHtml(path)
