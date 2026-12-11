@@ -223,4 +223,24 @@ class PiSsePayloadParsingTest {
         assertEquals("thinking", events[0].thinking)
         assertEquals("answer", events[0].content)
     }
+
+    /**
+     * pi-web 0.22.0 的 `ctx.ui.setFooter()` / `setHeader()` 会推 `extension_footer` /
+     * `extension_header`（载荷只有 `lines`）。手机端没有终端行渲染，必须显式忽略：
+     * 落到兼容 fallback 就会变成一条空 delta 事件，占着列表又什么都不显示。
+     */
+    @Test
+    fun `extension footer and header events are ignored`() {
+        val footer = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"extension_footer","lines":["main ✔ 2 changed"]}"""
+        )
+        val header = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"extension_header","lines":null}"""
+        )
+
+        assertTrue(footer.isEmpty())
+        assertTrue(header.isEmpty())
+    }
 }

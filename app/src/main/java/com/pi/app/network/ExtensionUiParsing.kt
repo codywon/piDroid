@@ -20,6 +20,8 @@ object ExtensionUiParsing {
     fun of(obj: JsonObject): ExtensionUiDialog? {
         val id = obj.stringOrNull("id") ?: return null
         val method = obj.stringOrNull("method") ?: return null
+        // pi-web 0.21.0（ADR 0008）：`custom` 可能由扩展注册的 web card 承接，`lines` 只是兜底。
+        val webCard = obj.get("webCard")?.takeIf { it.isJsonObject }?.asJsonObject
         return ExtensionUiDialog(
             id = id,
             method = method,
@@ -33,7 +35,9 @@ object ExtensionUiParsing {
             // 只有带截止时间的请求才给：pi-web 只在 `timeout` 为正且有限时下发 expiresAt。
             expiresAt = obj.longOrNull("expiresAt"),
             // 只有显式 true 才算已关闭：缺字段（旧版本、或非 custom）一律当未关闭处理。
-            closed = obj.get("closed")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true
+            closed = obj.get("closed")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true,
+            webCardPlacement = webCard?.stringOrNull("placement") ?: "",
+            webCardToolCallId = webCard?.stringOrNull("toolCallId") ?: ""
         )
     }
 }

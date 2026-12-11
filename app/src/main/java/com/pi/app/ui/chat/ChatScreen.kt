@@ -5007,6 +5007,8 @@ private fun ExtensionUiDialogHost(
         )
 
         // custom：扩展渲染自己的面板，手机端没有按键通道，只读展示 + 关闭。
+        // pi-web 0.21.0（ADR 0008）的 web card 只展示 `lines` 文本兜底；`placement=panel` 的卡片
+        // 在 pi-web 里不阻塞对话，这里额外说明一句，避免用户以为会话被自己卡住了。
         ExtensionUiDialog.METHOD_CUSTOM -> AlertDialog(
             onDismissRequest = dismiss,
             title = { Text(dialog.title.ifBlank { "扩展面板" }, style = MaterialTheme.typography.titleMedium) },
@@ -5015,6 +5017,14 @@ private fun ExtensionUiDialogHost(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    if (dialog.webCardPlacement == "panel") {
+                        Text(
+                            text = "该扩展卡片在电脑端以侧边面板展示；手机端无法运行卡片内容，以下为它的文字兜底。",
+                            fontSize = 11.5.sp,
+                            color = theme.textMuted
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
                     dialog.lines.forEach { line ->
                         Text(
                             text = line,

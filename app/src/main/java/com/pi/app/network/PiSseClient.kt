@@ -464,6 +464,10 @@ class PiSseClient(private val prefs: AppPreferences) {
                     // 「新会话」）。手机端没有分叉入口，显式忽略：落到下面的兼容 fallback 会
                     // 变成一条 delta 为空的事件。
                     "user_message_entry" -> emptyList()
+                    // 0.22.0 起扩展可以自绘页脚/页头（`ctx.ui.setFooter()` / `setHeader()`，
+                    // 载荷只有 `lines`）。手机端没有终端行渲染，显式忽略；不写在 fallback 上，
+                    // 是因为它们带的是字符串数组，以后 fallback 改了取键就容易误当正文。
+                    "extension_footer", "extension_header" -> emptyList()
 
                     else -> {
                         // 兼容简化格式 (delta / thinking / tool)

@@ -136,4 +136,39 @@ class ExtensionUiParsingTest {
             dialog("""{"type":"extension_ui_request","id":"u15","method":"confirm","timeout":5000}""")!!.expiresAt
         )
     }
+
+    /**
+     * pi-web 0.21.0（ADR 0008）：`custom` 的 `webCard` 说明这张面板的真实位置。
+     * `lines` 依旧是兑底文本，手机端只靠它展示，但要知道 panel 卡片在电脑端不阻塞对话。
+     */
+    @Test
+    fun `a claimed panel card keeps its placement`() {
+        val d = dialog(
+            """{"type":"extension_ui_request","id":"u16","method":"custom","lines":["tic-tac-toe"],
+                 "webCard":{"placement":"panel","props":{"turn":"x"}}}"""
+        )
+
+        Assert.assertEquals("panel", d!!.webCardPlacement)
+        Assert.assertEquals("", d.webCardToolCallId)
+        Assert.assertEquals(listOf("tic-tac-toe"), d.lines)
+    }
+
+    @Test
+    fun `a tool card names its tool call`() {
+        val d = dialog(
+            """{"type":"extension_ui_request","id":"u17","method":"custom",
+                 "webCard":{"toolCallId":"call-7"}}"""
+        )
+
+        Assert.assertEquals("call-7", d!!.webCardToolCallId)
+        Assert.assertEquals("", d.webCardPlacement)
+    }
+
+    @Test
+    fun `a request without webCard has no card fields`() {
+        val d = dialog("""{"type":"extension_ui_request","id":"u18","method":"custom","lines":["a"]}""")
+
+        Assert.assertEquals("", d!!.webCardPlacement)
+        Assert.assertEquals("", d.webCardToolCallId)
+    }
 }

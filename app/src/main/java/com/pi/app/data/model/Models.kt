@@ -376,6 +376,17 @@ data class FileIndexMatch(
     val isDir: Boolean = false
 )
 
+/**
+ * `GET /api/file-index/browse?cwd=&path=` 的回答（pi-web 0.22.0）：
+ * 把用户点名的*目录*列出来，而`不是过滤项目索引。`path` 已经是带输入前缀的显示路径。
+ *
+ * `truncated` 为真表示服务端截到上限（200 条），界面上的匹配数只能当「至少」来读。
+ */
+data class PathListing(
+    val entries: List<FileIndexMatch> = emptyList(),
+    val truncated: Boolean = false
+)
+
 /** 文件元信息（GET /api/files/<path>?type=meta） */
 data class FileMeta(
     val size: Long = 0L,
@@ -410,7 +421,26 @@ data class FileTextChunk(
      * 而不能把空串当成「空文本文件」展示。
      */
     val binary: Boolean = false,
-    val mtime: String? = null
+    val mtime: String? = null,
+    /**
+     * 能不能就地编辑（pi-web 0.21.0 / ADR 0009）。只有首块（offset = 0）、
+     * 且整文件能安全过一遍 textarea 时才带；旧网关没有这个字段时为 null。
+     */
+    val edit: FileTextEdit? = null
+)
+
+/**
+ * 就地编辑许可。
+ *
+ * 上游 `lib/text-edit.ts` 的 `TextEditInfo`：
+ * - `{ editable: true, sha256 }` —— 保存时要原样回传这个哈希，服务端比一次才肯写；
+ * - `{ editable: false, reason }` —— `size`（文件太大）/ `encoding`（非 UTF-8）/ 
+ *   `lineEndings`（LF 与 CRLF 混用或孤 CR）/ `access`（能看不能写）。
+ */
+data class FileTextEdit(
+    val editable: Boolean = false,
+    val sha256: String = "",
+    val reason: String = ""
 )
 
 /** 人类可读体积（B / KB / MB） */
@@ -1187,7 +1217,17 @@ data class ExtensionUiDialog(
      */
     val expiresAt: Long? = null,
     /** custom 面板已被扩展自己关掉（不再阻塞会话） */
-    val closed: Boolean = false
+    val closed: Boolean = false,
+    /**
+     * pi-web 0.21.0 起的 web card（ADR 0008）：`custom` 请求的 `webCard` 字段。
+     *
+     * 卡片是扩展注册的浏览器模块（`GET /api/web-plugins`），手机端没有卡片宿，
+     * 所以只把它的**位置**和**归属**读下来：`placement == "panel"` 的卡片在 pi-web 里
+     * 不阻塞对话（右侧面板），只有 `toolCallId` 形态才是工具卡；两种情况本机都只展示
+     * `lines` 文本兜底，但不能把它们当成「会话被卡住」的原因。
+     */
+    val webCardPlacement: String = "",
+    val webCardToolCallId: String = ""
 ) {
     /** 扩展在等用户回答（对齐上游 `isBlockingExtensionUiRequest`）。 */
     val isBlocking: Boolean
@@ -1335,7 +1375,15 @@ data class ModelConfigItem(
     val deepSeekThinkingCompat: Boolean = false,
     val developerRole: Boolean = false,
     val thinkingLevel: String = "",
-    val thinkingLevelMap: List<ThinkingLevelItem> = defaultThinkingLevelMap()
+    val thinkingLevelMap: List<ThinkingLevelItem> = defaultThinkingLevelMap(),
+    /**
+     * `samplingParams` 的 JSON 文本（pi-web 0.22.0）。空 = 未设置。
+     * 保存前由 [SamplingParamsFields.validateAll] 拦住非法输入，所以这里可能装着用户正在敲的
+     * 半截 JSON —— 它在保存之前不会影响 models.json。
+     */
+    val samplingParamsText: String = "",
+    /** `samplingParamsByThinkingLevel` 的 JSON 文本，同样是用户正在编辑的草稿。 */
+    val samplingParamsByLevelText: String = ""
 ) {
     companion object {
         fun defaultThinkingLevelMap(): List<ThinkingLevelItem> = listOf(
@@ -1453,6 +1501,9 @@ object ModelConfigConverter {
                     }
 
                     val thinkingLevel = mObj.get("thinkingLevel").asSafeString()
+                    // pi-web 0.22.0：采样参数的原文（对象缩进展示、字符串原样保留）
+                    val samplingParamsText = SamplingParamsFields.format(mObj.get(SamplingParamsFields.KEY))
+                    val samplingParamsByLevelText = SamplingParamsFields.format(mObj.get(SamplingParamsFields.BY_LEVEL_KEY))
 
                     // 思考等级映射
                     val levelMapItems = mutableListOf<ThinkingLevelItem>()
@@ -1497,7 +1548,9 @@ object ModelConfigConverter {
                             deepSeekThinkingCompat = deepSeekThinking,
                             developerRole = developerRole,
                             thinkingLevel = thinkingLevel,
-                            thinkingLevelMap = levelMapItems
+                            thinkingLevelMap = levelMapItems,
+                            samplingParamsText = samplingParamsText,
+                            samplingParamsByLevelText = samplingParamsByLevelText
                         )
                     )
                 }
@@ -1693,6 +1746,10 @@ object ModelConfigConverter {
                 } else {
                     mObj.remove("thinkingLevelMap")
                 }
+
+                // 采样参数：空输入 = 删掉这个键；否则写入用户给的对象（非法文本在保存前就被拦下）
+                SamplingParamsFields.apply(mObj, SamplingParamsFields.KEY, m.samplingParamsText)
+                SamplingParamsFields.apply(mObj, SamplingParamsFields.BY_LEVEL_KEY, m.samplingParamsByLevelText)
 
                 modelsArr.add(mObj)
             }
