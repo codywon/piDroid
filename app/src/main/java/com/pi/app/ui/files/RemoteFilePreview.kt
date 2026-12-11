@@ -73,7 +73,14 @@ internal data class RemoteFilePreviewData(
     val nextOffset: Long = 0L,
     val sizeBytes: Long = 0L,
     val truncated: Boolean = false,
-    val isBinary: Boolean = false
+    val isBinary: Boolean = false,
+    /** 首块给出的就地编辑许可（pi-web 0.21.0 / ADR 0009）；旧网关为 null。 */
+    val edit: com.pi.app.data.model.FileTextEdit? = null,
+    /**
+     * 文本文件的原样内容（不带「（空文件）」占位或错误文案）。
+     * 就地编辑必須从它开始，否则空文件会带着占位文字被存回磁盘。
+     */
+    val rawText: String? = null
 )
 
 internal object RemoteFilePreviewLoader {
@@ -135,6 +142,8 @@ internal object RemoteFilePreviewLoader {
         var sizeBytes = meta?.size ?: 0L
         var truncated = false
         var isBinary = false
+        var edit: com.pi.app.data.model.FileTextEdit? = null
+        var rawText: String? = null
         val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
 
         when (resolvedKind) {
@@ -204,10 +213,13 @@ internal object RemoteFilePreviewLoader {
                         message = "此文件为二进制文件（${formatBytes(chunk.size)}），不支持文本预览。推荐使用下方按钮调用外部工具打开。"
                     } else {
                         text = chunk.content.ifBlank { "（空文件）" }
+                        rawText = chunk.content
                     }
                     nextOffset = chunk.nextOffset
                     truncated = chunk.truncated
                     sizeBytes = chunk.size
+                    // 只有首块带 `edit`，而这里读的就是 offset = 0
+                    edit = chunk.edit
                 } else {
                     text = "读取文件失败：${chunkRes.exceptionOrNull()?.message}"
                 }
@@ -229,7 +241,9 @@ internal object RemoteFilePreviewLoader {
             nextOffset = nextOffset,
             sizeBytes = sizeBytes,
             truncated = truncated,
-            isBinary = isBinary
+            isBinary = isBinary,
+            edit = edit,
+            rawText = rawText
         )
     }
 }

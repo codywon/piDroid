@@ -250,4 +250,59 @@ class FileListParsingTest {
         // UNC 网络路径
         assertEquals("%2F%2Fserver/share/dir", FileListParsing.encodeFilePath("//server/share/dir/"))
     }
+
+    /**
+     * pi-web 0.22.0 的 `GET /api/file-index/browse`：先判定「这不是一个索引查询，而是点名目录」，
+     * 再把返回的 `../x` 条目解成绝对路径。两边都纯字符串，所以能在这里钉死。
+     */
+    @Test
+    fun `path queries are told apart from index queries`() {
+        assertTrue(FileListParsing.isOutsideCwdPathQuery("../shared"))
+        assertTrue(FileListParsing.isOutsideCwdPathQuery("./src"))
+        assertTrue(FileListParsing.isOutsideCwdPathQuery("D:/project"))
+        assertTrue(FileListParsing.isOutsideCwdPathQuery("/home/user"))
+        assertTrue(FileListParsing.isOutsideCwdPathQuery("src/../lib"))
+
+        assertFalse("普通关键词仍然是索引查询", FileListParsing.isOutsideCwdPathQuery("ChatInput"))
+        assertFalse(FileListParsing.isOutsideCwdPathQuery("lib/file-fuzzy.ts"))
+        assertFalse(FileListParsing.isOutsideCwdPathQuery(""))
+        // `~` 开头的条目无法在手机端还原成绝对路径，故意不接（见函数注释）
+        assertFalse(FileListParsing.isOutsideCwdPathQuery("~/Dev"))
+    }
+
+    @Test
+    fun `relative path queries resolve against the listed directory`() {
+        assertEquals("D:/myscript/shared", FileListParsing.resolvePathQuery("D:/myscript/pi-app/server", "../../shared"))
+        assertEquals("D:/myscript/pi-app/lib", FileListParsing.resolvePathQuery("D:/myscript/pi-app/src", "../lib"))
+        assertEquals("D:/myscript/pi-app/src", FileListParsing.resolvePathQuery("D:/myscript/pi-app/src", "./"))
+        assertEquals("/home/user/x", FileListParsing.resolvePathQuery("/home/user", "x"))
+    }
+
+    @Test
+    fun `absolute path queries ignore the base`() {
+        assertEquals("D:/other/place", FileListParsing.resolvePathQuery("D:/repo/sub", "D:/other/place"))
+        assertEquals("/var/log", FileListParsing.resolvePathQuery("/home/user", "/var/log"))
+    }
+
+    @Test
+    fun `parent traversal stops at the root instead of failing`() {
+        assertEquals("D:/", FileListParsing.resolvePathQuery("D:/a", ".."))
+        assertEquals("/", FileListParsing.resolvePathQuery("/a", ".."))
+        // 盘符根必须带尾斜杠，否则它拿不到 isAbsolutePath，拼路径时会变成相对路径
+        assertTrue(FileListParsing.isAbsolutePath(FileListParsing.resolvePathQuery("D:/a", "..")))
+    }
+
+    @Test
+    fun `browse answers are parsed into entries and a truncated flag`() {
+        val body = """{"entries":[{"path":"../lib","isDir":true},{"path":"../a.ts","isDir":false},{"bad":1}],"truncated":true}"""
+
+        val listing = FileListParsing.parsePathListing(body)!!
+
+        assertEquals(2, listing.entries.size)
+        assertEquals("../lib", listing.entries[0].path)
+        assertTrue(listing.entries[0].isDir)
+        assertFalse(listing.entries[1].isDir)
+        assertTrue(listing.truncated)
+        assertNull(FileListParsing.parsePathListing("<html>502</html>"))
+    }
 }

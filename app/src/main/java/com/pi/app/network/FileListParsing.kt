@@ -4,6 +4,7 @@ import com.google.gson.JsonParser
 import com.pi.app.data.model.FileDirectoryListing
 import com.pi.app.data.model.FileEntry
 import com.pi.app.data.model.FileIndexMatch
+import com.pi.app.data.model.PathListing
 
 /**
  * 文件目录与索引响应的纯解析工具（纯 JVM，不依赖 Android 运行时）。
@@ -259,5 +260,98 @@ object FileListParsing {
 
     private fun isWindowsStyle(path: String): Boolean {
         return (path.length >= 2 && path[1] == ':' && path[0].isLetter()) || path.startsWith("//")
+    }
+
+    // ==========================================================================
+    // @ 菜单的目录列表（pi-web 0.22.0 的 GET /api/file-index/browse）
+    // ==========================================================================
+
+    private val WINDOWS_ABSOLUTE_RE = Regex("^[a-zA-Z]:[\\\\/]")
+
+    /**
+     * 这个搜索词是在「点名一个目录」而不是在过滤项目索引（对齐上游 `lib/at-path.ts`
+     * 的 `isOutsideCwdPathQuery()`）：`/abs`、`C:/x`、`\\host\share`、带 `.`/`..` 段。
+     *
+     * `~` 开头的写法这里不接：返回的条目会以 `~/…` 开头，而手机端拿不到远端主目录来还原绝对路径；
+     * 用户要进主目录走文件浏览器自己的「用户主目录」入口。
+     */
+    fun isOutsideCwdPathQuery(query: String): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return false
+        if (q == "~" || q.startsWith("~/")) return false
+        if (q.startsWith("/") || WINDOWS_ABSOLUTE_RE.containsMatchIn(q) || q.startsWith("\\\\")) return true
+        return Regex("(?:^|/)\\.\\.?(?:/|$)").containsMatchIn(q)
+    }
+
+    /** 解析 `GET /api/file-index/browse` 的回答；结构不对时返回 null。 */
+    fun parsePathListing(body: String?): PathListing? {
+        val root = runCatching { JsonParser.parseString(body.orEmpty()).asJsonObject }.getOrNull() ?: return null
+        val array = root.get("entries")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        val entries = array.mapNotNull { element ->
+            val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+            val path = obj.get("path")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val isDir = obj.get("isDir")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+            FileIndexMatch(path = path, isDir = isDir)
+        }
+        val truncated = root.get("truncated")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+        return PathListing(entries = entries, truncated = truncated)
+    }
+
+    /** 绝对路径（POSIX `/x`、Windows `C:/x` 或 `C:\\x`、UNC `//host`）。 */
+    fun isAbsolutePath(path: String): Boolean {
+        val p = path.trim()
+        return p.startsWith("/") || p.startsWith("\\\\") || WINDOWS_ABSOLUTE_RE.containsMatchIn(p)
+    }
+
+    /**
+     * 把 `../a/./b` 这类词解到 `base` 上的绝对路径（纯字符串，不碰文件系统）。
+     *
+     * 与上游 `parseAtPath()` 的 `path.resolve(cwd, displayBase)` 同义：超过根目录的 `..`
+     * 停在根上而不是报错——用户在搜索框里退着退着就到了根，不该变成一个失败。
+     */
+    fun resolvePathQuery(base: String, token: String): String {
+        val raw = token.trim().replace('\\', '/')
+        val baseClean = base.trim().replace('\\', '/').trimEnd('/')
+        val isAbsoluteInput = raw.startsWith("/") || raw.startsWith("//") || WINDOWS_ABSOLUTE_RE.containsMatchIn(raw)
+        val combined = when {
+            isAbsoluteInput -> raw
+            baseClean.isEmpty() -> raw
+            else -> "$baseClean/$raw"
+        }
+
+        // 根前缀：UNC（//host/share）/ Windows 盘符（D:）/ POSIX（/）
+        var root = ""
+        var rest = combined
+        if (combined.startsWith("//")) {
+            val parts = combined.trimStart('/').split('/')
+            root = "//${parts.getOrNull(0).orEmpty()}/${parts.getOrNull(1).orEmpty()}"
+            rest = parts.drop(2).joinToString("/")
+        } else if (WINDOWS_ABSOLUTE_RE.containsMatchIn(combined)) {
+            root = combined.substring(0, 2)
+            rest = combined.substring(2)
+        }
+        val floorAtRoot = root.isNotEmpty() || combined.startsWith("/")
+        val out = ArrayDeque<String>()
+        for (segment in rest.split('/')) {
+            when {
+                segment.isEmpty() || segment == "." -> Unit
+                segment == ".." -> {
+                    if (out.isNotEmpty()) out.removeLast()
+                    else if (!floorAtRoot) out.addLast("..")
+                }
+                else -> out.addLast(segment)
+            }
+        }
+        val body = out.joinToString("/")
+        val joined = when {
+            // 盘符根保留尾斜杠（"D:" → "D:/"）：单独一个 "D:" 不算绝对路径，
+            // 后续的 joinPath / 点开预览会把它当成相对路径拼错。
+            root.length == 2 -> if (body.isEmpty()) "$root/" else "$root/$body"
+            root.startsWith("//") -> "$root/$body"
+            combined.startsWith("/") -> "/$body"
+            else -> body
+        }.let { if (it.length > 1) it.trimEnd('/') else it }
+        return joined.ifEmpty { root.ifEmpty { if (combined.startsWith("/")) "/" else "" } }
     }
 }

@@ -107,6 +107,11 @@ internal fun FilesScreen(
     onAtMention: (relativePath: String, isDir: Boolean) -> Unit = { _, _ -> },
     onLoadDirectory: suspend (String, Boolean) -> Result<FileDirectoryListing>,
     onSearchFiles: suspend (String, String) -> Result<List<com.pi.app.data.model.FileIndexMatch>>,
+    /**
+     * pi-web 0.22.0 的 `GET /api/file-index/browse`：搜索框里敲的是**路径**（`../x`、`D:/x`）
+     * 时列该目录，而不是过滤项目索引。为 null 时不接这种搜索词（回到旧行为）。
+     */
+    onBrowsePath: (suspend (cwd: String, path: String) -> Result<com.pi.app.data.model.PathListing>)? = null,
     onLoadGitStatus: suspend (String) -> Result<GitStatusResult>,
     onLoadFileMeta: suspend (String) -> Result<FileMeta>,
     onLoadFileTextChunk: suspend (String, Long) -> Result<FileTextChunk>,
@@ -120,6 +125,11 @@ internal fun FilesScreen(
     onCreateFolder: (suspend (parentDir: String, name: String) -> Result<String>)? = null,
     onMoveEntry: (suspend (sourcePath: String, destinationDir: String, newName: String) -> Result<String>)? = null,
     onDeleteEntry: (suspend (targetPath: String) -> Result<Unit>)? = null,
+    /**
+     * pi-web 0.21.0 就地编辑（ADR 0009）：`POST /api/files/<path>?type=write`。
+     * `base` 是打开时的 sha256；成功返回新的 sha256。为 null 时不出编辑入口。
+     */
+    onSaveFileText: (suspend (path: String, text: String, base: String) -> Result<String>)? = null,
     /**
      * 「浏览电脑文件」模式：起始目录只是**上次记住的位置**，不是边界，
      * 因此可以一直向上退到盘符根（如 `D:/`）才退出页面。
@@ -183,6 +193,14 @@ internal fun FilesScreen(
     var previewNextOffset by remember { mutableStateOf(0L) }
     var previewSizeBytes by remember { mutableStateOf(0L) }
     var previewRequestSeq by remember { mutableIntStateOf(0) }
+    // 就地编辑（pi-web 0.21.0 / ADR 0009）：是否可写由首块的 `edit` 决定，基线哈希保存时原样回传
+    var previewEdit by remember { mutableStateOf<com.pi.app.data.model.FileTextEdit?>(null) }
+    var previewRawText by remember { mutableStateOf<String?>(null) }
+    var editBaseSha by remember { mutableStateOf("") }
+    var editorOpen by remember { mutableStateOf(false) }
+    var editorText by remember { mutableStateOf("") }
+    var editorMessage by remember { mutableStateOf<String?>(null) }
+    var isSavingEdit by remember { mutableStateOf(false) }
 
     fun closePreview() {
         previewRequestSeq += 1
@@ -195,6 +213,11 @@ internal fun FilesScreen(
         previewMessage = null
         isPreviewLoading = false
         isPreviewLoadingMore = false
+        previewEdit = null
+        previewRawText = null
+        editBaseSha = ""
+        editorOpen = false
+        editorMessage = null
     }
 
     // 判断当前是否还能向上退回父级目录。
@@ -264,7 +287,27 @@ internal fun FilesScreen(
         }
         searchLoading = true
         delay(150)
-        val res = onSearchFiles(currentPath, searchQuery.trim())
+        val query = searchQuery.trim()
+        if (onBrowsePath != null && FileListParsing.isOutsideCwdPathQuery(query)) {
+            // 点名目录：让服务端列真实目录（索引里没有 cwd 以外的文件），
+            // 再把 `../x` 这类相对路径解成绝对路径，点击/预览/引用才能直接用。
+            onBrowsePath(currentPath, query)
+                .onSuccess { listing ->
+                    searchResults = listing.entries.map { entry ->
+                        SearchTreeNode(
+                            name = entry.path.replace('\\', '/').trimEnd('/').substringAfterLast('/'),
+                            path = FileListParsing.resolvePathQuery(currentPath, entry.path),
+                            isDir = entry.isDir
+                        )
+                    }
+                }
+                .onFailure {
+                    searchResults = emptyList()
+                }
+            searchLoading = false
+            return@LaunchedEffect
+        }
+        val res = onSearchFiles(currentPath, query)
         res.onSuccess { matches ->
             val paths = matches.map { it.path }
             searchResults = FileTreeState.buildSearchTree(paths)
@@ -290,6 +333,11 @@ internal fun FilesScreen(
         previewTruncated = false
         isPreviewLoadingMore = false
         isPreviewLoading = true
+        previewEdit = null
+        previewRawText = null
+        editBaseSha = ""
+        // 故意不动 editorOpen / editorMessage：文件看门狗（?type=watch）会在编辑期间触发重新加载，
+        // 那里若顺手关掉编辑器，用户正在敲的正文会凭空消失。编辑器只由用户自己关。
 
         coroutineScope.launch {
             val dataSource = object : FilePreviewDataSource {
@@ -312,6 +360,9 @@ internal fun FilesScreen(
             previewSizeBytes = data.sizeBytes
             previewPdfFile = data.pdfFile
             previewText = data.text
+            previewEdit = data.edit
+            previewRawText = data.rawText
+            editBaseSha = data.edit?.sha256.orEmpty()
 
             data.imageBytes?.let { bytes ->
                 val (decodedImg, dims) = com.pi.app.ui.components.decodeFullImagePreview(bytes)
@@ -644,7 +695,12 @@ internal fun FilesScreen(
                         } else {
                             LazyColumn(modifier = Modifier.fillMaxSize()) {
                                 fun renderSearchNode(node: SearchTreeNode, depth: Int) {
-                                    val fullPath = FileListParsing.joinPath(currentPath, node.path)
+                                    // 路径浏览的结果已经是绝对路径（`../x` 已解开），不能再拼当前目录
+                                    val fullPath = if (FileListParsing.isAbsolutePath(node.path)) {
+                                        node.path.replace('\\', '/')
+                                    } else {
+                                        FileListParsing.joinPath(currentPath, node.path)
+                                    }
                                     item(key = "search:$fullPath") {
                                         val entry = FileEntry(name = node.name, isDir = node.isDir)
                                         FileRow(
@@ -833,6 +889,16 @@ internal fun FilesScreen(
                 onBack = { closePreview() },
                 onToggleRawMode = { raw -> previewRawMode = raw },
                 onLoadMore = { loadMorePreviewText() },
+                canEdit = previewEdit?.editable == true && !previewTruncated &&
+                    previewRawText != null && onSaveFileText != null,
+                onStartEdit = {
+                    val body = previewRawText
+                    if (body != null && editBaseSha.isNotBlank()) {
+                        editorText = body
+                        editorMessage = null
+                        editorOpen = true
+                    }
+                },
                 onOpenExternal = { onOpenExternal(activePreviewPath) },
                 onReload = { openFilePreview(activePreviewPath) },
                 onOpenLink = { href, baseDir ->
@@ -854,6 +920,41 @@ internal fun FilesScreen(
                 },
                 onDownloadFile = { p ->
                     onDownloadFile(p)
+                }
+            )
+        }
+
+        // 就地编辑覆盖层（pi-web 0.21.0 / ADR 0009）：保存时把打开时拿到的 sha256 原样回传，
+        // 磁盘上已被模型改过就 409，由服务端说了算。
+        if (editorOpen && previewPath != null && onSaveFileText != null) {
+            FileTextEditorOverlay(
+                title = previewTitle,
+                path = previewPath!!,
+                initialText = editorText,
+                isSaving = isSavingEdit,
+                message = editorMessage,
+                onCancel = { if (!isSavingEdit) editorOpen = false },
+                onSave = { text ->
+                    val target = previewPath
+                    if (target != null && !isSavingEdit) {
+                        isSavingEdit = true
+                        editorMessage = null
+                        coroutineScope.launch {
+                            onSaveFileText(target, text, editBaseSha)
+                                .onSuccess { newSha ->
+                                    editBaseSha = newSha
+                                    editorText = text
+                                    editorOpen = false
+                                    Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+                                    // 重新拉一次：BOM 与换行由服务端决定，界面以磁盘上的内容为准
+                                    openFilePreview(target)
+                                }
+                                .onFailure { err ->
+                                    editorMessage = err.message ?: "保存失败"
+                                }
+                            isSavingEdit = false
+                        }
+                    }
                 }
             )
         }

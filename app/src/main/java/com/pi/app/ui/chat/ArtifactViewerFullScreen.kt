@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.MoreVert
@@ -147,6 +148,12 @@ internal fun ArtifactViewerFullScreen(
     onDownloadFile: ((String) -> Unit)? = null,
     onWatchFileChanges: ((String) -> Flow<Unit>)? = null,
     onDownloadMediaToCache: (suspend (String) -> Result<File>)? = null,
+    /**
+     * 就地编辑入口（pi-web 0.21.0 / ADR 0009）：服务端说这份文件可写、且调用方提供了
+     * [onStartEdit] 时才出现。旧网关没有 `edit` 字段，`canEdit` 恒为 false。
+     */
+    canEdit: Boolean = false,
+    onStartEdit: (() -> Unit)? = null,
 ) {
     val theme = LocalAppTheme.current
 
@@ -263,6 +270,21 @@ internal fun ArtifactViewerFullScreen(
                                     contentDescription = "引用到当前对话",
                                     tint = theme.textSecondary,
                                     modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        // 2.5 就地编辑按钮（pi-web 0.21.0 / ADR 0009）：只有服务端说可写才出现
+                        if (canEdit && onStartEdit != null && !path.isNullOrBlank()) {
+                            IconButton(
+                                onClick = { onStartEdit() },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "编辑此文件",
+                                    tint = theme.textSecondary,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
