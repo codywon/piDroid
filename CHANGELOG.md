@@ -3,6 +3,11 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.65] - 2026-12-11
+> 2.0.64 因三条新增单测自身写错（非功能缺陷）未产出安装包：`SamplingParamsFieldsTest` 用了一段非法 JSON 当夹具、`WorktreeManagementPolicyTest` 断言「已移除的检出不可管理」但策略没把 `removedWorktree` 算进去、`FileListParsingTest` 的盘符根期望是 `D:/` 而实现把它 trim 成了 `D:`。本版本修正策略与解析，并订正三处用例，其余内容与 2.0.64 一致。
+- **`removedWorktree` 真正参与门禁**：`WorktreeManagementPolicy.canManage()` 现在要求 `isGit && isTopLevel && !removedWorktree`，「已移除的检出」不再可能露出建删入口。
+- **盘符根不再被 trim 掉尾斜杠**：`FileListParsing.resolvePathQuery()` 退到 `D:` 时保持 `D:/`，否则它不算绝对路径，后续拼路径会拼错。
+- **单测夹具订正**：字符串型采样参数用 `JsonPrimitive` 构造，不再依赖非法 JSON 字面量。
 ## [2.0.64] - 2026-12-11
 ### 🔌 pi-web 0.22.0 对齐（上）技能开关不再静默失败
 - **技能开关必须带 `cwd`**：pi-web 0.22.0 起 `PATCH /api/skills` 先按 cwd 校验、再用该 cwd 的技能列表做写白名单，不带 cwd 一律 400 `cwd required`。旧实现只发 `filePath`，界面先切状态、服务端没落盘，下次刷新弹回去。现在单条与批量都带上当前项目 cwd，失败就直接回滚本地状态并提示（实测未带 cwd 时确为 400）。
