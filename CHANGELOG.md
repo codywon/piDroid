@@ -3,6 +3,29 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.64] - 2026-12-11
+### 🔌 pi-web 0.22.0 对齐（上）技能开关不再静默失败
+- **技能开关必须带 `cwd`**：pi-web 0.22.0 起 `PATCH /api/skills` 先按 cwd 校验、再用该 cwd 的技能列表做写白名单，不带 cwd 一律 400 `cwd required`。旧实现只发 `filePath`，界面先切状态、服务端没落盘，下次刷新弹回去。现在单条与批量都带上当前项目 cwd，失败就直接回滚本地状态并提示（实测未带 cwd 时确为 400）。
+- **批量结果的 `read_only`**：0.22.0 在 `results[]` 里逐条报 `code: "read_only"`，其余条目仍然生效；手机端现在把它们列出来提示「跳过」，不再假装全部成功。
+### 🌳 pi-web 0.22.0 对齐（中）Worktree 写操作收紧
+- **子目录不再管理检出**：上游对非仓库/检出根一律 403，GET 也只回空列表加 `isTopLevel: false`。手机端按 `isTopLevel` 收口「新建 / 移除」入口，并写明原因；不再拿子目录当仓库根发请求（实测子目录 DELETE 为 403）。
+- **已移除的检出单独说明**：解析上游新字段 `removedWorktree`，和被删目录一样不再提供建删入口；`GET /api/worktrees` 对已删目录返回 400 `cwd-missing`，直接把服务端写明的目录透出到提示里。
+### 🛠 网关 SDK 对齐
+- **`@earendil-works/pi-coding-agent` 1.7.0 → 1.9.0**：与 pi-web 0.22.0 内置版本一致，避免主程序与伴侣网关跑在两代 SDK 上；`dist/core/model-runtime.js` / `dist/config.js` 子路径与 `ModelRuntime.create` 已实测可用，网关单测 181/181 全绿（含 `sdkSource === 'submodules'` 的预热用例）。
+### 📡 pi-web 0.22.0 对齐（SSE 与 web card）
+- **显式忽略 `extension_footer` / `extension_header`**：0.22.0 起扩展可以自绘页脚/页头，手机端没有终端行渲染；不写在兼容 fallback 上是防止以后 fallback 取键变化把它们误当正文。
+- **web card 只做文字兜底**：解析 `extension_ui_request.custom` 的 `webCard`（`placement` / `toolCallId`）。本机不运行卡片 JS，`panel` 位置的卡片会额外说明「电脑端以侧边面板展示」，避免用户误以为会话被自己卡住。
+### ✍️ pi-web 0.21.0 特性对齐（一）文件就地编辑
+- **文件查看器可编辑文本**：接入 `POST /api/files/<path>?type=write`（ADR 0009），顶部新增「编辑」入口，只在上游说 `edit.editable` 时出现。保存把打开时的 sha256 原样回传，服务端在逐文件写队列里再比一次，磁盘上已被模型改过就 409 并提示「重新加载后再编辑」，绝不静默覆盖；413（超过 4 MB）/415 也各有明确文案。
+- **空文件不会被写脏**：编辑缓冲取原始正文，不用「（空文件）」占位文本。
+### 🔎 pi-web 0.22.0 对齐（下）路径式搜索
+- **搜索框直接敲路径就列目录**：`../shared`、`./src`、`D:/x`、`/home/x` 走 `GET /api/file-index/browse` 列真实目录（项目索引里没有 cwd 以外的文件），返回的相对路径在本地解析成绝对路径后再打开、预览或引用；超过根目录的 `..` 停在根上而不是报错。
+- **`~` 开头的写法暂不接**：条目以 `~/…` 返回，手机端拿不到远端主目录来还原绝对路径，进主目录仍走文件浏览器自带的「用户主目录」入口。
+### 🧪 单元测试
+- 新增 `SkillToggleContractTest`（7 例：cwd 必须进 payload、空 cwd 不发空串、批量、服务端错误文案、`read_only` 提取）、`FileTextEditContractTest`（7 例：base 回传、无哈希的「可编辑」不可信、旧网关无 `edit`、四种不可编辑原因、409 当冲突说、成功回包沿用旧哈希）、`WorktreeManagementPolicyTest`（7 例：`removedWorktree` 解析、子目录/已移除的门禁与文案）、`SamplingParamsFieldsTest`（8 例）。
+- 扩展 `ExtensionUiParsingTest`（`webCard` 三种形态）、`PiSsePayloadParsingTest`（footer/header 被忽略）、`FileListParsingTest`（路径式搜索判定、相对路径解析、盘符根、browse 回包解析）。
+### 🧩 采样参数（samplingParams）编辑
+- **模型高级设置新增两个 JSON 输入框**：`samplingParams` 与 `samplingParamsByThinkingLevel`，对齐 pi-web 0.22.0 的校验语义 —— 必须是 JSON 对象，否则拦住保存（写坏会让 pi 整份 models.json 读不出来）；清空即删键，非法文本不会覆盖磁盘上已有的值。界面同时把不合法原因直接显示在输入框下方。
 ## [2.0.63] - 2026-12-05
 > 2.0.62 因单元测试 `AuthInterceptorTest` 引用了 Android compileSdk 类路径缺失的 `com.sun.net.httpserver.HttpServer` 未产出安装包，本版本修复该单测依赖并完整发布安全加固、性能优化与代码精简改动。
 - **单测编译修复**：`AuthInterceptorTest` 改用标准库 `java.net.ServerSocket` 模拟跨源跳转与 401 鉴权隔离测试，消除对 `com.sun.net.httpserver` 的依赖。
