@@ -91,8 +91,8 @@ object WorktreeResponseParsing {
  */
 object WorktreeManagementPolicy {
 
-    /** 能否创建/移除检出：Git 仓库的顶层（含检出根）才可以。 */
-    fun canManage(result: WorktreesResult): Boolean = result.isGit && result.isTopLevel
+    /** 能否创建/移除检出：Git 仓库的顶层（含检出根）才可以，且不能是已移除的检出。 */
+    fun canManage(result: WorktreesResult): Boolean = result.isGit && result.isTopLevel && !result.removedWorktree
 
     /** 不能管理时的原因文案；可以管理时为 null。 */
     fun blockedReason(result: WorktreesResult): String? = when {

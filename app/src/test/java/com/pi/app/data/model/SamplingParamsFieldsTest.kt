@@ -25,7 +25,9 @@ class SamplingParamsFieldsTest {
 
     @Test
     fun `a string value is shown as it was stored`() {
-        Assert.assertEquals("{半截", SamplingParamsFields.format(JsonParser.parseString(""""{半截""")))
+        // 磁盘上存的是「没解析成功的原文」时，编辑框要原样还回去，不能悄悄抹掉
+        val stored = com.google.gson.JsonPrimitive("{半截")
+        Assert.assertEquals("{半截", SamplingParamsFields.format(stored))
     }
 
     @Test

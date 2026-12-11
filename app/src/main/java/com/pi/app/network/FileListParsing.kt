@@ -351,7 +351,7 @@ object FileListParsing {
             root.startsWith("//") -> "$root/$body"
             combined.startsWith("/") -> "/$body"
             else -> body
-        }.let { if (it.length > 1) it.trimEnd('/') else it }
+        }.let { if (it.length > 1 && !WINDOWS_ABSOLUTE_RE.containsMatchIn(it)) it.trimEnd('/') else it }
         return joined.ifEmpty { root.ifEmpty { if (combined.startsWith("/")) "/" else "" } }
     }
 }
