@@ -43,6 +43,9 @@ fun WorktreeManagementDialog(
     var submittedBranchCount by remember { mutableIntStateOf(-1) }
     var pendingDeleteTarget by remember { mutableStateOf<WorktreeItem?>(null) }
     var dirtyWarningTarget by remember { mutableStateOf<WorktreeItem?>(null) }
+    // pi-web 0.22.0：子目录 / 已移除的检出不接受建删（服务端 403），先在这里收口
+    val canManage = com.pi.app.data.model.WorktreeManagementPolicy.canManage(worktreesResult)
+    val blockedReason = com.pi.app.data.model.WorktreeManagementPolicy.blockedReason(worktreesResult)
 
     LaunchedEffect(worktreesResult.worktrees.size, isOperating) {
         if (submittedBranchCount >= 0 && !isOperating) {
@@ -120,6 +123,7 @@ fun WorktreeManagementDialog(
                     WorktreeCardItem(
                         item = item,
                         isOperating = isOperating,
+                        canDelete = canManage,
                         onSwitch = { onSwitchWorktree(item) },
                         onDelete = { pendingDeleteTarget = item }
                     )
@@ -130,7 +134,18 @@ fun WorktreeManagementDialog(
             HorizontalDivider(color = theme.outline.copy(alpha = 0.5f))
             Spacer(modifier = Modifier.height(10.dp))
 
+            // pi-web 0.22.0：子目录 / 已移除检出不接受建删，入口直接不渲染，只说原因
+            if (!canManage && blockedReason != null) {
+                Text(
+                    text = blockedReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = theme.textMuted,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+            }
+
             // 新建 Worktree 输入区
+            if (canManage) {
             Text(
                 text = "新建 Worktree 分支检出：",
                 style = MaterialTheme.typography.labelSmall,
@@ -168,6 +183,7 @@ fun WorktreeManagementDialog(
                 ) {
                     Text("创建并检出", fontSize = 12.sp)
                 }
+            }
             }
         }
     }
@@ -243,6 +259,7 @@ fun WorktreeManagementDialog(
 private fun WorktreeCardItem(
     item: WorktreeItem,
     isOperating: Boolean,
+    canDelete: Boolean,
     onSwitch: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -330,7 +347,7 @@ private fun WorktreeCardItem(
                     }
                 }
 
-                if (!item.isMain) {
+                if (!item.isMain && canDelete) {
                     IconButton(
                         onClick = onDelete,
                         enabled = !isOperating,
