@@ -3,6 +3,10 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.66] - 2026-12-12
+- 修复打开旧会话时弹出乱码扩展面板的问题。手机端跳过桌面侧边卡片，扩展确实在等待桌面操作时在输入框上方提示，选择、确认和输入仍可在手机上完成。
+- 会话重连时根据服务端的待处理请求清单移除已关闭的扩展请求。
+
 ## [2.0.65] - 2026-12-11
 > 2.0.64 因三条新增单测自身写错（非功能缺陷）未产出安装包：`SamplingParamsFieldsTest` 用了一段非法 JSON 当夹具、`WorktreeManagementPolicyTest` 断言「已移除的检出不可管理」但策略没把 `removedWorktree` 算进去、`FileListParsingTest` 的盘符根期望是 `D:/` 而实现把它 trim 成了 `D:`。本版本修正策略与解析，并订正三处用例，其余内容与 2.0.64 一致。
 - **`removedWorktree` 真正参与门禁**：`WorktreeManagementPolicy.canManage()` 现在要求 `isGit && isTopLevel && !removedWorktree`，「已移除的检出」不再可能露出建删入口。

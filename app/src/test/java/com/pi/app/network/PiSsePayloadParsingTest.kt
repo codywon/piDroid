@@ -224,6 +224,35 @@ class PiSsePayloadParsingTest {
         assertEquals("answer", events[0].content)
     }
 
+    @Test
+    fun `replayed desktop panel does not block or emit its terminal text`() {
+        val payload = """
+            {"type":"extension_ui_request","id":"u-panel","method":"custom",
+             "lines":["\u001b[31mterminal content\u001b[0m"],"webCard":{"placement":"panel"}}
+        """.trimIndent()
+        val event = PiSseClient.parsePiWebSsePayload(null, payload).single()
+
+        assertFalse(event.extensionUi!!.isBlocking)
+        assertTrue(event.effectiveText.isEmpty())
+    }
+
+    @Test
+    fun `connected distinguishes no pending extension requests from a missing list`() {
+        val pending = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"connected","pendingExtensionUiIds":["u1","u2","u1",null,7]}"""
+        ).single()
+        val empty = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"connected","pendingExtensionUiIds":[]}"""
+        ).single()
+        val legacy = PiSseClient.parsePiWebSsePayload(null, """{"type":"connected"}""").single()
+
+        assertEquals(setOf("u1", "u2"), pending.pendingExtensionUiIds)
+        assertEquals(emptySet<String>(), empty.pendingExtensionUiIds)
+        assertNull(legacy.pendingExtensionUiIds)
+    }
+
     /**
      * pi-web 0.22.0 的 `ctx.ui.setFooter()` / `setHeader()` 会推 `extension_footer` /
      * `extension_header`（载荷只有 `lines`）。手机端没有终端行渲染，必须显式忽略：

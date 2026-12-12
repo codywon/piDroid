@@ -113,7 +113,11 @@ class PiSseClient(private val prefs: AppPreferences) {
                             AgentSseEvent(
                                 type = "connected",
                                 isStreaming = streaming,
-                                phaseLabel = if (streaming) "正在等待模型..." else null
+                                phaseLabel = if (streaming) "正在等待模型..." else null,
+                                pendingExtensionUiIds = obj.safeArray("pendingExtensionUiIds")
+                                    ?.mapNotNull { id ->
+                                        id.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                                    }?.toSet()
                             )
                         )
                     }

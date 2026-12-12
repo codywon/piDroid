@@ -3037,7 +3037,7 @@ class PiApiClient(private val prefs: AppPreferences) {
      * 回答扩展的对话框：`POST /api/agent/{id}` `{"type":"extension_ui_response"}`。
      *
      * pi-web 的三种回执形态（`lib/types.ts` 的 `ExtensionUiResponse`）：
-     *  - select / input / editor / custom → `{id, value}`；
+     *  - select / input / editor → `{id, value}`；
      *  - confirm → `{id, confirmed}`；
      *  - 用户关掉不答 → `{id, cancelled:true}`。
      *

@@ -9,9 +9,8 @@ import org.junit.Test
  * `extension_ui_request` 的字段解析。
  *
  * 这些用例守的是两件事：
- * 1. 阻塞式请求（扩展在等用户回答，包括 session_start 阶段）必须能被完整还原，
- *    否则会话会一直停在原地而界面上什么都没有；
- * 2. 通知式请求不能被当成对话框弹出来 —— 用户没法「回答」一条 notify。
+ * 1. 阻塞式请求要保留回答或提示用户所需的字段，包括 session_start 阶段的请求。
+ * 2. 通知和桌面侧边栏卡片不能被当成阻塞请求。
  */
 class ExtensionUiParsingTest {
 
@@ -67,8 +66,7 @@ class ExtensionUiParsingTest {
         val open = dialog("""{"type":"extension_ui_request","id":"u5","method":"custom","lines":["a","b"]}""")
         val closed = dialog("""{"type":"extension_ui_request","id":"u6","method":"custom","lines":["a"],"closed":true}""")
 
-        Assert.assertEquals(listOf("a", "b"), open!!.lines)
-        Assert.assertTrue(open.isBlocking)
+        Assert.assertTrue(open!!.isBlocking)
         Assert.assertFalse(closed!!.isBlocking)
     }
 
@@ -137,38 +135,24 @@ class ExtensionUiParsingTest {
         )
     }
 
-    /**
-     * pi-web 0.21.0（ADR 0008）：`custom` 的 `webCard` 说明这张面板的真实位置。
-     * `lines` 依旧是兑底文本，手机端只靠它展示，但要知道 panel 卡片在电脑端不阻塞对话。
-     */
     @Test
-    fun `a claimed panel card keeps its placement`() {
+    fun `a desktop panel card does not block the session`() {
         val d = dialog(
             """{"type":"extension_ui_request","id":"u16","method":"custom","lines":["tic-tac-toe"],
                  "webCard":{"placement":"panel","props":{"turn":"x"}}}"""
         )
 
         Assert.assertEquals("panel", d!!.webCardPlacement)
-        Assert.assertEquals("", d.webCardToolCallId)
-        Assert.assertEquals(listOf("tic-tac-toe"), d.lines)
+        Assert.assertFalse(d.isBlocking)
     }
 
     @Test
-    fun `a tool card names its tool call`() {
+    fun `a tool card still blocks until answered on desktop`() {
         val d = dialog(
             """{"type":"extension_ui_request","id":"u17","method":"custom",
                  "webCard":{"toolCallId":"call-7"}}"""
         )
 
-        Assert.assertEquals("call-7", d!!.webCardToolCallId)
-        Assert.assertEquals("", d.webCardPlacement)
-    }
-
-    @Test
-    fun `a request without webCard has no card fields`() {
-        val d = dialog("""{"type":"extension_ui_request","id":"u18","method":"custom","lines":["a"]}""")
-
-        Assert.assertEquals("", d!!.webCardPlacement)
-        Assert.assertEquals("", d.webCardToolCallId)
+        Assert.assertTrue(d!!.isBlocking)
     }
 }

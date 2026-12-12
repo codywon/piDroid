@@ -588,9 +588,8 @@ class MainActivity : ComponentActivity() {
         var searchHits by remember { mutableStateOf<List<SessionSearchHit>>(emptyList()) }
         var isSearching by remember { mutableStateOf(false) }
         var searchJob by remember { mutableStateOf<Job?>(null) }
-        // 扩展的阻塞式对话框（pi-web `extension_ui_request`）：扩展在等用户回答时整个会话停住，
-        // 包括 `session_start` 阶段——所以这是会话级状态，切会话时必须跟着清。
-        var extensionUiDialogs by remember { mutableStateOf<List<ExtensionUiDialog>>(emptyList()) }
+        // 扩展的阻塞请求也可能出现在 session_start 阶段，随会话切换清空。
+        var extensionUiRequests by remember { mutableStateOf<List<ExtensionUiDialog>>(emptyList()) }
         // 会话目录已被删除时给出的 Fork 机会（pi-web 0.18.0 的 fork `{cwd}`）：非空即弹框
         var forkIntoCwdOffer by remember { mutableStateOf<ForkIntoCwdOffer?>(null) }
         // 未读标记：与 pi-web 一致，属于「本设备」状态（它存在浏览器 localStorage）
@@ -1878,6 +1877,9 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         "connected" -> {
+                            event.pendingExtensionUiIds?.let { pendingIds ->
+                                extensionUiRequests = extensionUiRequests.filter { it.id in pendingIds }
+                            }
                             isGatewayOnline = true
                             // 连上即视为活跃：否则刚开流就被「静默太久」判定为断流，立刻又重挂一次
                             lastSseActivityAt = System.currentTimeMillis()
@@ -2305,7 +2307,8 @@ class MainActivity : ComponentActivity() {
                         "session_ended" -> {
                             // pi-web 0.16.0：会话结束时服务端推这条后主动关流（之后不会再有心跳）。
                             // 它和断线在 OkHttp 那一侧形状一样，但语义相反：不是网断了，是会话没了。
-                            // 这里把执行态、锁与流式气泡收尾；PiSseClient 随后会补一条 DISCONNECTED，且不再重挂。
+                            // 这里清理执行态和待答请求，PiSseClient 随后转为 DISCONNECTED。
+                            extensionUiRequests = emptyList()
                             completionSettleJob?.cancel()
                             completionSettleJob = null
                             isAgentBusy = false
@@ -2342,17 +2345,17 @@ class MainActivity : ComponentActivity() {
                                             Toast.makeText(this@MainActivity, text, duration).show()
                                         }
                                     }
-                                    // 扩展自己关掉的面板：上游用「同一个 id 再发一条 closed」表示，
-                                    // 而不是 extension_ui_closed —— 不收拾的话对话框会永远挂在屏幕上。
-                                    dialog.method == ExtensionUiDialog.METHOD_CUSTOM && dialog.closed -> {
-                                        extensionUiDialogs = extensionUiDialogs.filterNot { it.id == dialog.id }
+                                    // custom 关闭时，上游重发同一个 id 并加 closed。桌面侧边栏也不阻塞。
+                                    dialog.method == ExtensionUiDialog.METHOD_CUSTOM && !dialog.isBlocking -> {
+                                        extensionUiRequests = extensionUiRequests.filterNot { it.id == dialog.id }
                                     }
-                                    // 其余通知式方法（setStatus / setWidget / setTitle / set_editor_text）
-                                    // 没有对应的手机界面：显式忽略，而不是落到下面那个会造假的默认分支。
                                     dialog.isBlocking -> {
-                                        // 重连会重放仍挂着的请求：按 id 去重 / 就地替换，不重复弹。
-                                        extensionUiDialogs =
-                                            extensionUiDialogs.filterNot { it.id == dialog.id } + dialog
+                                        // 重连会重放请求，自绘面板重绘时也会复用 id，就地更新队列。
+                                        extensionUiRequests = if (extensionUiRequests.any { it.id == dialog.id }) {
+                                            extensionUiRequests.map { if (it.id == dialog.id) dialog else it }
+                                        } else {
+                                            extensionUiRequests + dialog
+                                        }
                                     }
                                 }
                             }
@@ -2360,7 +2363,7 @@ class MainActivity : ComponentActivity() {
                         "extension_ui_closed" -> {
                             val closedId = event.extensionUiId
                             if (closedId != null) {
-                                extensionUiDialogs = extensionUiDialogs.filterNot { it.id == closedId }
+                                extensionUiRequests = extensionUiRequests.filterNot { it.id == closedId }
                             }
                         }
                         "editor_paste" -> {
@@ -2478,8 +2481,7 @@ class MainActivity : ComponentActivity() {
             // 在途身份与阶段文案（对齐 pi-web 的 finishRun：新会话不得带着上一场的流式身份）
             streamingMessageId = null
             agentPhaseLabel = null
-            // 扩展对话框：上一个会话的提问不该出现在新会话里（且它已经没人能答了）
-            extensionUiDialogs = emptyList()
+            extensionUiRequests = emptyList()
         }
 
         // 打开任务会话：先建立 SSE 实时监听防止丢包，同时并发拉取完整历史快照
@@ -3469,7 +3471,8 @@ class MainActivity : ComponentActivity() {
                         // 上传目标必须是真实的会话工作目录（不是工作区显示名）
                         apiClient.uploadFiles(currentSession?.cwd ?: "", files)
                     },
-                    extensionUiDialog = extensionUiDialogs.firstOrNull(),
+                    extensionUiDialog = extensionUiRequests.firstOrNull { it.method != ExtensionUiDialog.METHOD_CUSTOM },
+                    isWaitingForDesktopExtension = extensionUiRequests.any { it.method == ExtensionUiDialog.METHOD_CUSTOM },
                     onExtensionUiRespond = { dialog, value, confirmed, cancelled ->
                         val sid = activeSessionId
                         if (sid.isNotBlank()) {
@@ -3483,11 +3486,11 @@ class MainActivity : ComponentActivity() {
                                 ).onSuccess {
                                     // 回执确实送到了才出队：先在本地抹掉再发，一旦请求失败，
                                     // 对话框就永远消失而扩展还在等，会话彻底卡死且无从重试。
-                                    extensionUiDialogs = extensionUiDialogs.filterNot { it.id == dialog.id }
-                                    // 新会话的 session_start 可能正卡在这个对话框上：#1678 之后
-                                    // `/api/agent/new` 会在 session_start 结束前就回包，扩展随后才把
-                                    // 模型/思考级别定下来。答完后按运行时状态纠一次（自带本地切换守卫）。
-                                    if (messages.isEmpty()) refreshSessionModelFromRuntime(sid)
+                                    if (currentSession?.id == sid) {
+                                        extensionUiRequests = extensionUiRequests.filterNot { it.id == dialog.id }
+                                        // session_start 的扩展可在收到回答后才决定模型/思考级别。
+                                        if (messages.isEmpty()) refreshSessionModelFromRuntime(sid)
+                                    }
                                 }.onFailure { err ->
                                     // 对话框留着，用户可以再点一次
                                     Toast.makeText(
@@ -3903,6 +3906,7 @@ class MainActivity : ComponentActivity() {
                                                 currentSession = sess.copy(id = activeId)
                                             }
                                             queuedMessages.clear()
+                                            extensionUiRequests = emptyList()
                                             agentPhaseLabel = null
                                             streamingMessageId = null
                                             commandsRevision++

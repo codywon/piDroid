@@ -1189,10 +1189,9 @@ enum class SseConnectionState {
  * 扩展的 `extension_ui_request`（pi-web `lib/types.ts` 的 `ExtensionUiRequest`）。
  *
  * 分两类，判据是上游 `isBlockingExtensionUiRequest()`：
- *  - **阻塞式**（select / confirm / input / editor，以及未关闭的 custom）：扩展在等用户回答，
- *    会话就停在原地 —— 包括 `session_start` 阶段，所以新会话也可能被它挡住；
- *  - **通知式**（notify / setStatus / setWidget / setTitle / set_editor_text）：不需要回答，
- *    只是往页面推一点状态。
+ *  - **阻塞式**（select / confirm / input / editor，以及未关闭、且不在桌面侧边栏的 custom）：
+ *    扩展在等用户操作，会话就停在原地，包括 `session_start` 阶段。
+ *  - **非阻塞式**（如 notify、setWidget、桌面侧边栏的 custom）：不需要回答。
  *
  * pi-web 只在事件流里发这些请求（`/api/agent/new` 可能先回包、对话框随后到），
  * 重连时会把仍然挂着的请求重放一遍，所以调用侧必须按 [id] 去重。
@@ -1206,7 +1205,6 @@ data class ExtensionUiDialog(
     val options: List<String> = emptyList(),
     val placeholder: String = "",
     val prefill: String = "",
-    val lines: List<String> = emptyList(),
     /** notify 的级别：info | warning | error */
     val notifyType: String = "",
     /**
@@ -1218,22 +1216,14 @@ data class ExtensionUiDialog(
     val expiresAt: Long? = null,
     /** custom 面板已被扩展自己关掉（不再阻塞会话） */
     val closed: Boolean = false,
-    /**
-     * pi-web 0.21.0 起的 web card（ADR 0008）：`custom` 请求的 `webCard` 字段。
-     *
-     * 卡片是扩展注册的浏览器模块（`GET /api/web-plugins`），手机端没有卡片宿，
-     * 所以只把它的**位置**和**归属**读下来：`placement == "panel"` 的卡片在 pi-web 里
-     * 不阻塞对话（右侧面板），只有 `toolCallId` 形态才是工具卡；两种情况本机都只展示
-     * `lines` 文本兜底，但不能把它们当成「会话被卡住」的原因。
-     */
-    val webCardPlacement: String = "",
-    val webCardToolCallId: String = ""
+    /** pi-web 的 `webCard.placement == "panel"` 表示不阻塞会话的桌面侧边栏卡片。 */
+    val webCardPlacement: String = ""
 ) {
     /** 扩展在等用户回答（对齐上游 `isBlockingExtensionUiRequest`）。 */
     val isBlocking: Boolean
         get() = when (method) {
             METHOD_SELECT, METHOD_CONFIRM, METHOD_INPUT, METHOD_EDITOR -> true
-            METHOD_CUSTOM -> !closed
+            METHOD_CUSTOM -> !closed && webCardPlacement != "panel"
             else -> false
         }
 
@@ -1288,7 +1278,9 @@ data class AgentSseEvent(
     /** `extension_ui_request` 的载荷；其它事件为 null */
     val extensionUi: ExtensionUiDialog? = null,
     /** `extension_ui_closed` 要关掉的那个对话框 id */
-    val extensionUiId: String? = null
+    val extensionUiId: String? = null,
+    /** SSE `connected` 握手时仍待处理的扩展请求。null 表示上游未提供清单。 */
+    val pendingExtensionUiIds: Set<String>? = null
 ) {
     val effectiveText: String
         get() = delta ?: text ?: content ?: ""

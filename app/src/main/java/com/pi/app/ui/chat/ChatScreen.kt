@@ -276,8 +276,9 @@ fun ChatScreen(
      * 界面除了这个对话框什么都没有，所以必须由聊天页兜住。
      */
     extensionUiDialog: ExtensionUiDialog? = null,
+    isWaitingForDesktopExtension: Boolean = false,
     /**
-     * 回答对话框：`value`（select / input / editor / custom）、`confirmed`（confirm）、
+     * 回答对话框：`value`（select / input / editor）、`confirmed`（confirm）、
      * `cancelled`（用户关掉不答）。三者互斥，按方法取用。
      */
     onExtensionUiRespond: (ExtensionUiDialog, String?, Boolean?, Boolean) -> Unit =
@@ -1487,6 +1488,14 @@ fun ChatScreen(
                     .navigationBarsPadding()
                     .imePadding()
             ) {
+                if (isWaitingForDesktopExtension) {
+                    Text(
+                        text = "扩展正在等待操作，请在电脑端继续",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = theme.textSecondary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
                 // 1. 排队消息：对齐 pi-web 的紧凑面板（左侧 kind 标签 + 单行文本 + 右上角「放回输入框」）
                 if (queuedMessages.isNotEmpty()) {
                     Column(
@@ -4940,10 +4949,7 @@ private data class FollowSignal(
 /**
  * 扩展对话框的宿主（对齐 pi-web 的 `extension_ui_request` + `ExtensionUiResponse`）。
  *
- * 五种阻塞方法各自对应一种回答形态：
- *  - `select` → 点选项 → `{value}`；`confirm` → 是/否 → `{confirmed}`；
- *  - `input` / `editor` → 一段文本 → `{value}`；`custom` → 扩展自己的面板，手机上只读展示，
- *    关闭即 `{cancelled}`（手机端不实现面板内的按键通道 `extension_ui_input`）。
+ * `select`、`input`、`editor` 回传 `{value}`，`confirm` 回传 `{confirmed}`。
  *
  * 关闭（点外面 / 返回键）一律按 `{cancelled}` 上报，而不是把对话框从界面上抹掉：
  * 扩展还在等这一次回答，本地悄悄消失只会让会话一直卡在等输入。
@@ -5006,39 +5012,6 @@ private fun ExtensionUiDialogHost(
             onRespond = onRespond
         )
 
-        // custom：扩展渲染自己的面板，手机端没有按键通道，只读展示 + 关闭。
-        // pi-web 0.21.0（ADR 0008）的 web card 只展示 `lines` 文本兜底；`placement=panel` 的卡片
-        // 在 pi-web 里不阻塞对话，这里额外说明一句，避免用户以为会话被自己卡住了。
-        ExtensionUiDialog.METHOD_CUSTOM -> AlertDialog(
-            onDismissRequest = dismiss,
-            title = { Text(dialog.title.ifBlank { "扩展面板" }, style = MaterialTheme.typography.titleMedium) },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    if (dialog.webCardPlacement == "panel") {
-                        Text(
-                            text = "该扩展卡片在电脑端以侧边面板展示；手机端无法运行卡片内容，以下为它的文字兜底。",
-                            fontSize = 11.5.sp,
-                            color = theme.textMuted
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                    }
-                    dialog.lines.forEach { line ->
-                        Text(
-                            text = line,
-                            fontSize = 12.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = theme.textSecondary
-                        )
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } }
-        )
-
-        // 非阻塞方法不该走到这里（notify 已由上层转成提示，其余显式忽略）。
         else -> Unit
     }
 }
