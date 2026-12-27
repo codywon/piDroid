@@ -619,6 +619,15 @@ class PiApiClient(private val prefs: AppPreferences) {
             defaultModelId = currentModelId
         )
         val chatItems = parsedResult.items
+        // pi-web 0.25.0：根级 `labels`（pi 的条目标签）→ 挂到对应消息上（旧网关没有这个字段，空 map 直接跳过）。
+        run {
+            val entryLabels = EntryLabels.parse(json.safeObject("labels"))
+            if (entryLabels.isNotEmpty()) {
+                EntryLabels.byMessage(chatItems, entryLabels).forEach { (index, labels) ->
+                    if (index in chatItems.indices) chatItems[index] = chatItems[index].copy(labels = labels)
+                }
+            }
+        }
         if (parsedResult.lastContextTokens > 0) {
             lastAssistantContextTokens = parsedResult.lastContextTokens
             lastAssistantInTokens = parsedResult.lastInTokens

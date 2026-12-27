@@ -439,15 +439,29 @@ class PiSseClient(private val prefs: AppPreferences) {
                             (obj.safeString("status").equals("aborted", ignoreCase = true))
                         // 子代理还在跑时不能当“任务完成”处理（避免提前震动/推送）
                         val subagentsActive = obj.safeBoolean("subagentsActive") == true
+                        // pi-web 0.25.0：本轮以错误结束时 wrapper 会打 `failed: true`
+                        // （`agent-session-wrapper.ts` 的 `lastRunFailed`），
+                        // 桌面端据此把完成通知写成「任务失败」。
+                        val failed = obj.safeBoolean("failed") == true
                         listOf(
                             AgentSseEvent(
                                 type = "agent_end",
                                 done = true,
                                 isStreaming = false,
                                 aborted = isAborted,
+                                failed = failed,
                                 subagentsActive = subagentsActive
                             )
                         )
+                    }
+
+                    // pi-web 0.25.0：扩展命令的 `ctx.newSession()` 给会话开了新 id
+                    // （`session_replaced`）。桌面端带着草稿跳到新会话（`useAgentSession.ts`），
+                    // 手机端跟过去，不能把这条当成未知事件落进 fallback。
+                    "session_replaced" -> {
+                        val newSessionId = obj.safeString("newSessionId")?.takeIf { it.isNotBlank() }
+                        if (newSessionId == null) emptyList()
+                        else listOf(AgentSseEvent(type = "session_replaced", newSessionId = newSessionId))
                     }
 
                     "turn_completed", "done", "message_stop" -> {

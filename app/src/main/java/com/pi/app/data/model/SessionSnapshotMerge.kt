@@ -160,10 +160,17 @@ object SessionSnapshotMerge {
                 thinkingDurationSec = keepDuration,
                 modelName = keepModelName
             )
-        } else if (localItem.entryId.isNullOrBlank() && !diskItem.entryId.isNullOrBlank()) {
-            localItem.copy(entryId = diskItem.entryId)
         } else {
-            localItem
+            var merged = localItem
+            if (merged.entryId.isNullOrBlank() && !diskItem.entryId.isNullOrBlank()) {
+                merged = merged.copy(entryId = diskItem.entryId)
+            }
+            if (merged.labels != diskItem.labels) {
+                // 条目标签只存在服务端快照里（pi-web 0.25.0 的 `labels`），正文没变的本地项也得把快照上的
+                // 标签带上；快照没带标签（旧网关/摘要树）时保留本地已有的，不清空。
+                merged = merged.copy(labels = diskItem.labels.ifEmpty { merged.labels })
+            }
+            merged
         }
     }
 

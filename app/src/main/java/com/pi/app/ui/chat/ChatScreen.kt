@@ -3024,7 +3024,7 @@ fun ChatScreen(
                 android.widget.Toast.makeText(context, "已复制", android.widget.Toast.LENGTH_SHORT).show()
             },
             onAtMention = { relPath ->
-                val mentionText = if (relPath.contains(' ')) "@\"$relPath\" " else "@$relPath "
+                val mentionText = MentionText.mention(relPath)
                 val nextDraft = if (inputText.isBlank() || inputText.endsWith(' ')) {
                     inputText + mentionText
                 } else {
@@ -3215,6 +3215,39 @@ fun PiWebPhaseIndicator(text: String) {
     }
 }
 
+/**
+ * pi 的条目标签气泡（pi-web `components/EntryLabel.tsx` 的 `EntryLabelMark`）。
+ * 取色跟着主题的 accent（AppTheme.primary），与其他徽章保持同一套视觉。
+ */
+@Composable
+private fun EntryLabelChips(labels: List<String>, alignEnd: Boolean) {
+    val theme = LocalAppTheme.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (alignEnd) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        labels.forEach { label ->
+            Row(
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .border(1.dp, theme.primary.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                    .background(theme.primary.copy(alpha = 0.10f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "🔖 $label",
+                    fontSize = 11.sp,
+                    color = theme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ChatMessageItem(
     item: ChatItem,
@@ -3245,6 +3278,10 @@ fun ChatMessageItem(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
+        // pi-web 0.25.0：pi 的条目标签（EntryLabelMark）挂在所标记消息的上方，贴该消息所在一侧。
+        if (item.labels.isNotEmpty()) {
+            EntryLabelChips(labels = item.labels, alignEnd = item.role == MessageRole.USER)
+        }
         // 对标 pi-web MessageView.tsx：回合顶部显示模型名称 (如 Gemini 3.8 Flash High)
         // 流式期间在模型名右侧追加「↓ 估算 token + 彩色 t/s」(StreamingSpeedBadge)。
         // 注意：过程折叠组里 showModelHeader=false，所以流式徽标的显示条件不能挂在它上面，

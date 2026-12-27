@@ -612,6 +612,9 @@ class MainActivity : ComponentActivity() {
         var taskStartedAt by remember { mutableStateOf(0L) }
         var consecutiveIdlePolls by remember { mutableStateOf(0) }
         var hasNotifiedCompletionForCurrentRun by remember { mutableStateOf(false) }
+        // pi-web 0.25.0：本轮以错误结束（`agent_settled` / `prompt_done` 带 `failed: true`）。
+        // 完成通知据此写成「任务失败」，而不是「任务已完成」。
+        var currentRunFailed by remember { mutableStateOf(false) }
         var completionSettleJob by remember { mutableStateOf<Job?>(null) }
         // 压缩上下文是**按会话**的状态（见 CompactionUiState）：以前这里是一个全局 Boolean，
         // 手动压缩的 POST 在飞时切到任何会话，界面都显示「正在压缩上下文...」。
@@ -1082,6 +1085,7 @@ class MainActivity : ComponentActivity() {
                 isAgentBusy = true
                 taskStartedAt = now
                 hasNotifiedCompletionForCurrentRun = false
+                currentRunFailed = false
                 keepAliveManager.acquireWakeLock()
             } else {
                 keepAliveManager.renewWakeLockIfNeeded()
@@ -1143,7 +1147,8 @@ class MainActivity : ComponentActivity() {
                     hapticsAndNotify.notifyTaskCompleted(
                         sessionTitle = finishedTitle,
                         project = currentProject,
-                        sessionId = sessionId
+                        sessionId = sessionId,
+                        failed = currentRunFailed
                     )
                 }
                 // 立即更新常驻通知栏展示刚完成的任务与统计大盘
@@ -2281,6 +2286,8 @@ class MainActivity : ComponentActivity() {
                         "agent_end" -> {
                             // 仅当整个 Agent 会话执行链结束（且未处于自动重试等待期）时，经防抖确认后触发震动与提示音
                             isToolExecuting = false
+                            // pi-web 0.25.0：本轮是否以错误结束（wrapper 的 `failed`），供完成通知文案使用
+                            currentRunFailed = event.failed
                             // 1:1 对标 pi-web useAgentSession.ts 的 setAgentPhase(null)：
                             // 收到 agent_end 立即抹掉等待阶段，绝不留到 settle 期间甚至永久残留
                             agentPhaseLabel = null
@@ -2302,6 +2309,23 @@ class MainActivity : ComponentActivity() {
                                 completeAgentSessionRun(sessionId, syncSnapshot = true)
                             } else if (!isAutoRetrying) {
                                 scheduleAgentCompletionSettle(sessionId)
+                            }
+                        }
+                        "session_replaced" -> {
+                            // pi-web 0.25.0：扩展命令的 `ctx.newSession()` 给本会话开了新 id
+                            // （`session_replaced`）。桌面端带着草稿跳到新会话（useAgentSession 的
+                            // `rekeyDraft`），手机端也跳过去；旧会话随后由服务端关闭。
+                            val replacedSid = event.newSessionId
+                            if (!replacedSid.isNullOrBlank() && replacedSid != sessionId) {
+                                val draft = prefs.getSessionDraft(sessionId)
+                                if (draft.isNotBlank()) {
+                                    prefs.saveSessionDraft(replacedSid, draft)
+                                    prefs.saveSessionDraft(sessionId, "")
+                                }
+                                // 新会话可能还不在本地列表里：刷新后由
+                                // LaunchedEffect(pendingTargetSessionId, sessions) 切入它。
+                                pendingTargetSessionId = replacedSid
+                                loadSessions(silent = true)
                             }
                         }
                         "session_ended" -> {
@@ -2521,6 +2545,7 @@ class MainActivity : ComponentActivity() {
             isToolExecuting = false
             consecutiveIdlePolls = 0
             hasNotifiedCompletionForCurrentRun = !session.isRunning
+            currentRunFailed = false
             isAgentBusy = session.isRunning
             // 工具在跑时不要盖成「正在等待模型」（pi-web #1348，runStatePhase 规则）：
             // 否则工具明明在执行，顶部却先闪一下等待模型。
@@ -4129,12 +4154,9 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onAtMention = { relPath, isDir ->
-                        val mentionText = if (isDir) {
-                            val p = "${relPath.trimEnd('/')}/"
-                            if (p.contains(' ')) "@\"$p\" " else "@$p "
-                        } else {
-                            if (relPath.contains(' ')) "@\"$relPath\" " else "@$relPath "
-                        }
+                        // pi 1.11.0 起引用文本不再带 `@`（pi-web 0.25.0 `pathText()`）：
+                        // 文件工具直接拿路径当参数。
+                        val mentionText = com.pi.app.data.model.MentionText.mention(relPath, isDir = isDir)
                         val wsSession = sessions.firstOrNull {
                             com.pi.app.data.model.WorkspacePaths.samePath(it.cwd, cwd) ||
                                 com.pi.app.data.model.WorkspacePaths.samePath(it.workspacePath, cwd)

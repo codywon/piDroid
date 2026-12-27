@@ -103,7 +103,9 @@ class PiHapticsAndNotify(private val context: Context) {
     fun notifyTaskCompleted(
         sessionTitle: String,
         project: String = "默认项目",
-        sessionId: String? = null
+        sessionId: String? = null,
+        /** pi-web 0.25.0：本轮以错误结束（`failed`）时标题写成「任务失败」。 */
+        failed: Boolean = false
     ) {
         if (!prefs.taskCompletedNotifyEnabled) return
         try {
@@ -123,8 +125,14 @@ class PiHapticsAndNotify(private val context: Context) {
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_pi)
-                .setContentTitle("✓ 任务已完成 · $sessionTitle")
-                .setContentText("项目: $project · 所有步骤已执行完毕")
+                .setContentTitle(
+                    if (failed) "✗ 任务失败 · $sessionTitle"
+                    else "✓ 任务已完成 · $sessionTitle"
+                )
+                .setContentText(
+                    if (failed) "项目: $project · 本轮以错误结束（点开查看）"
+                    else "项目: $project · 所有步骤已执行完毕"
+                )
                 .setContentIntent(pendingIntent)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setOnlyAlertOnce(true)

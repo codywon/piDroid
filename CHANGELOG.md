@@ -3,6 +3,18 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.67] - 2026-12-27
+### 🔌 对齐 pi-web 0.25.0（协议面）
+- **新增 `failed` 收尾标记**：0.25.0 起本轮以错误结束时 `agent_settled` / `prompt_done` 带 `failed: true`。手机端完成后改用「✗ 任务失败」通知标题与文案，不再把报错结束写成「✓ 任务已完成」（对齐 pi-web 的通知行为）。
+- **新增 `session_replaced` 事件**：扩展命令调 `ctx.newSession()` 时服务端推这条并带 `newSessionId`。手机端显式识别它并把输入框草稿搬到新会话（对齐 pi-web 的 `rekeyDraft`），刷新列表后跟到新会话，不再把这条当未知事件丢掉。
+- **pi 的条目标签**：`GET /api/sessions/{id}` 根级新增 `labels: { entryId: label }`。解析后按 pi-web `labelsByMessage()` 的归属规则把标签顶在对应该条消息的上方（同一 assistant entry 拆出的工具卡不重复顶，工具结果的标签归给发起它的消息），新旧快照合并时保留标签。
+- **引用路径不再带 `@`**：pi 1.11.0 起 `@` 只用来开补全菜单、不留在正文（文件工具直接拿路径当参数，`@src/a.ts` 会被当成找 `@src` 目录）。三处「引用到对话」改走新增的纯逻辑 `MentionText`（对齐 pi-web 的 `pathText()`）：去 `@`、带空白加引号、`!` 开头补 `./`、单段绝对路径（`/export`）加引号。
+### 🛠 伴侣网关与 pi-web
+- **pi-web 升级到 `0.25.0`**（沿 `upgrade-piweb.ps1` 的顺序：停栈 → 释放目录锁 → 安装 0.25.0 → 启栈，已确认 30141 端口正常响应）。
+- **`@earendil-works/pi-coding-agent` 1.9.0 → 1.11.0**：与 pi-web 0.25.0 内置版本一致；`dist/core/model-runtime.js` / `dist/config.js` 子路径与 `ModelRuntime.create` 实测仍在，网关单测 181/181 全绿。
+### 🧪 单元测试
+- 新增 `EntryLabelsTest`（6 例：标签解析、归属、工具卡拆分、未知 id 忽略）、`MentionTextTest`（5 例）。
+- 扩展 `PiSsePayloadParsingTest`（`failed` 三种情形、`session_replaced` 有效与空 id）。
 ## [2.0.66] - 2026-12-12
 - 修复打开旧会话时弹出乱码扩展面板的问题。手机端跳过桌面侧边卡片，扩展确实在等待桌面操作时在输入框上方提示，选择、确认和输入仍可在手机上完成。
 - 会话重连时根据服务端的待处理请求清单移除已关闭的扩展请求。

@@ -1088,6 +1088,11 @@ data class ChatItem(
      * 所以绝大多数会话这里是空的。文案已在 `TranscriptNoticeParsing` 里定稿。
      */
     val notices: List<String> = emptyList(),
+    /**
+     * pi 的条目标签（`pi.setLabel()`）：pi-web 0.25.0 起 `GET /api/sessions/{id}` 根级带回
+     * `labels: { entryId: label }`，对齐 pi-web 的 `EntryLabelMark` 显示在消息上方。
+     */
+    val labels: List<String> = emptyList(),
     val timestamp: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
     /**
@@ -1259,6 +1264,13 @@ data class AgentSseEvent(
     val error: String? = null,
     val done: Boolean = false,
     val aborted: Boolean = false,
+    /**
+     * 本轮以错误结束（pi-web 0.25.0 给 `agent_settled` / `prompt_done` 打的 `failed`）。
+     * 完成通知据此写成「任务失败」，而不是「任务已完成」。
+     */
+    val failed: Boolean = false,
+    /** SSE `session_replaced`（扩展 `ctx.newSession()`）：本会话已被 `newSessionId` 取代 */
+    val newSessionId: String? = null,
     val isStreaming: Boolean? = null,
     val phaseLabel: String? = null,
     val modelName: String? = null,

@@ -272,4 +272,51 @@ class PiSsePayloadParsingTest {
         assertTrue(footer.isEmpty())
         assertTrue(header.isEmpty())
     }
+
+    /**
+     * pi-web 0.25.0：`agent_settled` / `prompt_done` 在本轮以错误结束时会带 `failed: true`，
+     * 桌面端据此把完成通知写成「任务失败」。旧网关没有这个字段时仍为 false。
+     */
+    @Test
+    fun `failed flag on agent_settled and prompt_done is parsed and defaults to false`() {
+        val settled = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"agent_settled","aborted":false,"failed":true}"""
+        ).single()
+        val settledOk = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"agent_settled","aborted":false}"""
+        ).single()
+        val promptDone = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"prompt_done","failed":true,"subagentsActive":true}"""
+        ).single()
+
+        assertEquals("agent_end", settled.type)
+        assertTrue(settled.failed)
+        assertFalse(settled.aborted)
+        assertFalse(settledOk.failed)
+        assertTrue(promptDone.failed)
+        assertTrue(promptDone.subagentsActive)
+    }
+
+    /**
+     * pi-web 0.25.0：扩展的 `ctx.newSession()` 推 `session_replaced`（带 `newSessionId`）。
+     * 必须显式认出，不能落到兼容 fallback 变成空正文事件。
+     */
+    @Test
+    fun `session_replaced carries the new session id and drops missing ids`() {
+        val replaced = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"session_replaced","sessionId":"s1","newSessionId":"s2"}"""
+        ).single()
+        assertEquals("session_replaced", replaced.type)
+        assertEquals("s2", replaced.newSessionId)
+
+        val missing = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"session_replaced","sessionId":"s1","newSessionId":""}"""
+        )
+        assertTrue(missing.isEmpty())
+    }
 }
