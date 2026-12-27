@@ -3,8 +3,10 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
-## [2.0.67] - 2026-12-27
+## [2.0.68] - 2026-12-27
+> 2.0.67 未产出安装包：新增的 `EntryLabels.byMessage()` 把同一条 entry 拆出的正文气泡与工具卡各算了一次标签（同一标签重复顶在消息上），CI 单测挡住了它，本版本按 `entryId` 去重后修正，其余内容与 2.0.67 一致。
 ### 🔌 对齐 pi-web 0.25.0（协议面）
+- **同一 entry 的标签只算一次**：`byMessage()` 按 `entryId` 去重，正文气泡与它拆出的工具卡不再重复顶同一个标签（工具结果的标签仍归给发起它的消息）。
 - **新增 `failed` 收尾标记**：0.25.0 起本轮以错误结束时 `agent_settled` / `prompt_done` 带 `failed: true`。手机端完成后改用「✗ 任务失败」通知标题与文案，不再把报错结束写成「✓ 任务已完成」（对齐 pi-web 的通知行为）。
 - **新增 `session_replaced` 事件**：扩展命令调 `ctx.newSession()` 时服务端推这条并带 `newSessionId`。手机端显式识别它并把输入框草稿搬到新会话（对齐 pi-web 的 `rekeyDraft`），刷新列表后跟到新会话，不再把这条当未知事件丢掉。
 - **pi 的条目标签**：`GET /api/sessions/{id}` 根级新增 `labels: { entryId: label }`。解析后按 pi-web `labelsByMessage()` 的归属规则把标签顶在对应该条消息的上方（同一 assistant entry 拆出的工具卡不重复顶，工具结果的标签归给发起它的消息），新旧快照合并时保留标签。

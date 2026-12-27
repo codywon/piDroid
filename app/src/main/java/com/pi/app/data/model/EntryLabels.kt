@@ -37,11 +37,12 @@ object EntryLabels {
     fun byMessage(items: List<ChatItem>, labels: Map<String, String>): Map<Int, List<String>> {
         if (labels.isEmpty() || items.isEmpty()) return emptyMap()
         val out = LinkedHashMap<Int, MutableList<String>>()
+        // 同一个 entryId 可能拆成多条（正文气泡 + 每张工具卡），同一条 label 只算一次。
+        val handledEntryIds = HashSet<String>()
         items.forEachIndexed { index, item ->
-            val label = item.entryId
-                ?.takeIf { it.isNotBlank() }
-                ?.let { labels[it] }
-                ?: return@forEachIndexed
+            val entryId = item.entryId?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val label = labels[entryId] ?: return@forEachIndexed
+            if (!handledEntryIds.add(entryId)) return@forEachIndexed
             val target = targetIndex(items, index)
             out.getOrPut(target) { mutableListOf() }.add(label)
         }
