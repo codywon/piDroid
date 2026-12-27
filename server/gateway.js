@@ -1271,19 +1271,39 @@ const LONG_UPSTREAM_TTFB_DEADLINE_MS = 120000;
 // 不是先攒完再发）。pi-web 0.17.0 起单次上传是合计 100MB，0.2MB/s 的上行就要 500s，
 // 120s 的窗口会把正常上传杀成 503 —— 用户看到「上传失败」，文件其实还在路上。
 const UPLOAD_TTFB_DEADLINE_MS = 600000;
+// `POST /api/agent/<id>` 上挂着 prompt / get_state 等命令，命令类型在 body 里，网关流式转发
+// 读不到。以前一律 5s，但 prompt 合法地会慢：
+// - pi-web 发 prompt 前会等 MCP 服务器连上（`mcpPromptPreparation()` → `prepareForPrompt()`，
+//   上限 `PROMPT_WAIT_MS = 10s`），服务器挂着时每次提示都要吃满这段时间；
+// - 冷会话/刚重启的 pi-web 起一次 wrapper 也要几秒；
+// - 请求体（尤其带图的提示词）还在手机上行 ⇒ frp 上传输时，pi-web 还没看到完整 body。
+// 5s 截止线会把它们杀成 503，App 归类为「未确认」→ 2.5s 后判成「未能送达，已退回输入框」，
+// 而服务端可能已经开始跑了。所以命令路由给 30s；状态轮询（GET）仍守 5s 快速失败。
+const AGENT_COMMAND_TTFB_DEADLINE_MS = 30000;
 function resolveUpstreamDeadlineMs(req) {
   const url = String((req && req.url) || '').toLowerCase();
+  const method = String((req && req.method) || '').toUpperCase();
+  const pathname = url.split('?')[0];
   // POST /api/files/<dir>?type=upload&conflict=…（精确匹配 type=upload，避免把 type=upload-check 误放宽到 10 分钟）
   if (url.includes('/upload') || /[?&]type=upload(?:&|$)/.test(url)) {
     return UPLOAD_TTFB_DEADLINE_MS;
   }
-  // 同一路径 `POST /api/agent/<id>` 上的命令不是一个量级：compact 要等一次完整的摘要生成
-  // （十几秒起），而 get_state / prompt / abort 都是毫秒级。命令类型在 body 里，网关是流式
-  // 转发、读不到 body，所以由调用方在 URL 上标注 `ttfb=long`（App 侧只给 compact 带）。
-  // 不能用「POST /api/agent 一律放宽」代替：那会把「提示词发不出去」的 5s 快速失败一起
-  // 拖成 120s，而卡死时的快速失败正是这条截止线存在的理由。
+  // 同一条路由上的命令不是一个量级：compact 要等一次完整的摘要生成（十几秒起），
+  // prompt/steer/follow-up 有 MCP 预检（最长 10s）与冷启动；命令类型在 body 里，
+  // 网关是流式转发、读不到 body，所以长命令由调用方在 URL 上标注 `ttfb=long`（App 现在
+  // 给 compact / compact-abort / prompt 都带）。
   if (url.includes('ttfb=long')) {
     return LONG_UPSTREAM_TTFB_DEADLINE_MS;
+  }
+  // 新会话的 spawn（POST /api/agent/new）：冷启动一次 runtime（加载 SDK/扩展/MCP），
+  // 不能套 5s。
+  if (method === 'POST' && pathname === '/api/agent/new') {
+    return LONG_UPSTREAM_TTFB_DEADLINE_MS;
+  }
+  // 会话命令（POST /api/agent/<id>，无子路径）：旧版 App 没带 ttfb=long 时也至少给 30s，
+  // 否则 MCP 服务器挂着时每次发消息都变成「未能送达」。
+  if (method === 'POST' && /^\/api\/agent\/[^/]+$/.test(pathname)) {
+    return AGENT_COMMAND_TTFB_DEADLINE_MS;
   }
   if (
     url.includes('/compact') ||
@@ -1910,6 +1930,7 @@ module.exports = {
   UPSTREAM_SLOW_MS,
   LONG_UPSTREAM_TTFB_DEADLINE_MS,
   UPLOAD_TTFB_DEADLINE_MS,
+  AGENT_COMMAND_TTFB_DEADLINE_MS,
   resolveUpstreamDeadlineMs,
   parseFileWriteMutation,
   armUpstreamDeadline,

@@ -2274,7 +2274,10 @@ class PiApiClient(private val prefs: AppPreferences) {
         if (images.isNotEmpty()) {
             payload["images"] = imagesToJson(images)
         }
-        return sendAgentCommandData(sessionId, payload).map { data ->
+        // 带 `ttfb=long`：pi-web 发 prompt 前会等 MCP 服务器连上（上限 10s）且冷会话要起
+        // runtime，带图的提示词还要先把大 body 传完——默认 5s 截止线会把它们杀成 503，
+        // App 就报「未能送达，已退回输入框」。
+        return sendAgentCommandData(sessionId, payload, query = "ttfb=long").map { data ->
             AgentCommandPayload.ackOf(data)
         }
     }
@@ -5189,7 +5192,8 @@ data class CatalogPreset(
                 payload["toolNames"] = toolNames
             }
             val req = Request.Builder()
-                .url("${baseUrl}/api/agent/new")
+                // 新会话的 runtime spawn（加载 SDK/扩展/MCP）可以超过默认 5s 截止线。
+                .url("${baseUrl}/api/agent/new?ttfb=long")
                 .post(gson.toJson(payload).toRequestBody(jsonMediaType))
                 .build()
             client.newCall(req).execute().use { resp ->

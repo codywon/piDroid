@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, parseFileWriteMutation, armUpstreamDeadline } = require('../gateway.js');
+const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, AGENT_COMMAND_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, parseFileWriteMutation, armUpstreamDeadline } = require('../gateway.js');
 
 function fakeRes({ headersSent = false } = {}) {
   const res = {
@@ -113,14 +113,28 @@ test('an upload gets the upload window, not the compile/export window', () => {
 });
 
 // `POST /api/agent/<id>` 同时挂着 prompt / get_state / compact：命令类型在 body 里，
-// 网关流式转发读不到。所以只认调用方在 URL 上标的 `ttfb=long`（App 只给 compact 带）。
-test('a marked slow command gets the long window; an unmarked one keeps 5s', () => {
+// 网关流式转发读不到。带 `ttfb=long` 的命令拿 120s；没带的会话命令（旧版 App 的 prompt、
+// 冷启动、MCP 预检最长 10s）拿 30s；GET 状态轮询仍守 5s 快速失败。
+test('agent command routes get a 30s window, ttfb=long the long window, polls stay at 5s', () => {
   const compact = { method: 'POST', url: '/api/agent/abc?ttfb=long' };
   const prompt = { method: 'POST', url: '/api/agent/abc' };
+  const promptWithQuery = { method: 'POST', url: '/api/agent/abc?ttfb=long' };
+  const newSession = { method: 'POST', url: '/api/agent/new' };
+  const lease = { method: 'POST', url: '/api/agent/abc/lease' };
+  const statePoll = { method: 'GET', url: '/api/agent/abc' };
+  const abort = { method: 'POST', url: '/api/agent/abc' };
 
   assert.equal(resolveUpstreamDeadlineMs(compact), LONG_UPSTREAM_TTFB_DEADLINE_MS);
-  // 关键性质：放宽只针对被标注的那一个请求，提示词发送仍然 5s 内失败。
-  assert.equal(resolveUpstreamDeadlineMs(prompt), UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(prompt), AGENT_COMMAND_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(abort), AGENT_COMMAND_TTFB_DEADLINE_MS);
+  // 带图的提示词上行可能远超 30s：App 带 ttfb=long 时拿 120s。
+  assert.equal(resolveUpstreamDeadlineMs(promptWithQuery), LONG_UPSTREAM_TTFB_DEADLINE_MS);
+  // 新会话的 runtime spawn 也要长窗口。
+  assert.equal(resolveUpstreamDeadlineMs(newSession), LONG_UPSTREAM_TTFB_DEADLINE_MS);
+  assert.ok(AGENT_COMMAND_TTFB_DEADLINE_MS > 10_000, 'MCP 预检上限 10s 必须小于命令窗口');
+  // 状态轮询与续租不得跟着放宽：卡死的上游要立刻暴露。
+  assert.equal(resolveUpstreamDeadlineMs(statePoll), UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(lease), UPSTREAM_TTFB_DEADLINE_MS);
 });
 
 test('the upload window covers a 100MB upload on a slow mobile uplink', () => {

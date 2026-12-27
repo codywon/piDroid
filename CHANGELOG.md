@@ -3,6 +3,13 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.69] - 2026-12-27
+### 📨 修复「未能送达，已退回输入框」
+- **根因不在 frp**：发送提示词的 `POST /api/agent/{id}` 被网关的 5s TTFB 截止线主动放弃（日志 `[Gateway] 上游 5s 未返回响应头，主动放弃 POST /api/agent/…`），回 503 后 App 归为「未确认」→ 2.5s 后对账判成未送达并退还草稿。但这次请求本来就会合法地超过 5s：pi-web 发 prompt 前要等 MCP 服务器连上（`PROMPT_WAIT_MS = 10s`，本机两个 MCP 都挂着时吃满）、冷会话/刚重启时要起一次 runtime，带图的提示词还要先把大 body 经 frp 上行完。
+- **网关**：`POST /api/agent/<id>`（会话命令，含 prompt/abort 等）截止线 5s → 30s；`POST /api/agent/new`（新会话 spawn）直接给 120s；`GET /api/agent/<id>` 状态轮询与 `/lease` 仍守 5s 快速失败；`ttfb=long` 仍为 120s。已用「限速 5KB/s 上传 60KB body」复现：旧规则 5.0s 回 503，改后 200 成功（实测 TTFB 12.6s）。
+- **App**：发送/引导/后续消息（`submitPrompt`）与 `/api/agent/new` 都带上 `ttfb=long`，带图大提示词在弱网上行时拿 120s 窗口。
+### 🧪 单元测试
+- `gateway-upstream-deadline.test.mjs`：新增「命令路由 30s / 新会话 120s / 状态轮询与续租仍 5s / MCP 10s 预检必须小于命令窗口」用例（8/8），网关全量 181/181 全绿。
 ## [2.0.68] - 2026-12-27
 > 2.0.67 未产出安装包：新增的 `EntryLabels.byMessage()` 把同一条 entry 拆出的正文气泡与工具卡各算了一次标签（同一标签重复顶在消息上），CI 单测挡住了它，本版本按 `entryId` 去重后修正，其余内容与 2.0.67 一致。
 ### 🔌 对齐 pi-web 0.25.0（协议面）
