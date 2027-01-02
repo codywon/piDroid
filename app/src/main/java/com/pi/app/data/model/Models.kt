@@ -1269,6 +1269,11 @@ data class AgentSseEvent(
      * 完成通知据此写成「任务失败」，而不是「任务已完成」。
      */
     val failed: Boolean = false,
+    /**
+     * pi-web 0.27.0：`agent_settled` / `prompt_done` 成功结束时带回回复开头，
+     * 完成通知据此展示摘要（对齐 pi-web / 推送的通知文案）。
+     */
+    val reply: String? = null,
     /** SSE `session_replaced`（扩展 `ctx.newSession()`）：本会话已被 `newSessionId` 取代 */
     val newSessionId: String? = null,
     val isStreaming: Boolean? = null,

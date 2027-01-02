@@ -319,4 +319,53 @@ class PiSsePayloadParsingTest {
         )
         assertTrue(missing.isEmpty())
     }
+
+    /**
+     * pi-web 0.27.0：`extension_editor_suggestion` 带 `text`，未知事件 fallback 会把它当正文；
+     * `extension_displays` 与 `tool_result_entry` 也是新版新增的 SSE 事件，手机端显式忽略。
+     */
+    @Test
+    fun `pi-web 0.27 extension display and tool result entry events are ignored`() {
+        val suggestion = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"extension_editor_suggestion","text":"继续上次的改动"}"""
+        )
+        val displays = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"extension_displays","extensionStatuses":[],"extensionWidgets":[],"editorSuggestion":"x"}"""
+        )
+        val toolResult = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"tool_result_entry","entryId":"e1","toolCallId":"t1"}"""
+        )
+
+        assertTrue(suggestion.isEmpty())
+        assertTrue(displays.isEmpty())
+        assertTrue(toolResult.isEmpty())
+    }
+
+    /**
+     * pi-web 0.27.0：成功结束的 `agent_settled` / `prompt_done` 会带 `reply`（回复开头），
+     * 供通知摘要；旧网关没有该字段时为 null。
+     */
+    @Test
+    fun `reply on agent_settled and prompt_done is parsed and defaults to null`() {
+        val settled = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"agent_settled","aborted":false,"reply":"已完成改动"}"""
+        ).single()
+        val promptDone = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"prompt_done","reply":"第一行\n第二行"}"""
+        ).single()
+        val legacy = PiSseClient.parsePiWebSsePayload(
+            null,
+            """{"type":"agent_settled","aborted":false}"""
+        ).single()
+
+        assertEquals("agent_end", settled.type)
+        assertEquals("已完成改动", settled.reply)
+        assertEquals("第一行\n第二行", promptDone.reply)
+        assertNull(legacy.reply)
+    }
 }

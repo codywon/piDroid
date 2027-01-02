@@ -339,6 +339,9 @@ class PiSseClient(private val prefs: AppPreferences) {
                     "tool_execution_start" -> {
                         val tcId = obj.safeString("toolCallId")
                         val tName = obj.safeString("toolName") ?: "tool"
+                        // pi-web 0.26.0 起 `tool_execution_start` 不再重复携带 `args`（回复里的
+                        // tool call 已有参数，由 toolcall_end 的 tool_call_ready 解析）；这里保留
+                        // 旧字段读取，只为兼容旧网关，参数缺失时由已有工具卡保留预览。
                         val argsElem = (obj.get("args") ?: obj.get("arguments") ?: obj.get("input"))
                             ?.takeIf { !it.isJsonNull }
                         val preview = extractPreview(argsElem)
@@ -443,6 +446,8 @@ class PiSseClient(private val prefs: AppPreferences) {
                         // （`agent-session-wrapper.ts` 的 `lastRunFailed`），
                         // 桌面端据此把完成通知写成「任务失败」。
                         val failed = obj.safeBoolean("failed") == true
+                        // pi-web 0.27.0：成功结束时附带回复开头，用于通知摘要。
+                        val reply = obj.safeString("reply")?.takeIf { it.isNotBlank() }
                         listOf(
                             AgentSseEvent(
                                 type = "agent_end",
@@ -450,6 +455,7 @@ class PiSseClient(private val prefs: AppPreferences) {
                                 isStreaming = false,
                                 aborted = isAborted,
                                 failed = failed,
+                                reply = reply,
                                 subagentsActive = subagentsActive
                             )
                         )
@@ -486,6 +492,13 @@ class PiSseClient(private val prefs: AppPreferences) {
                     // 载荷只有 `lines`）。手机端没有终端行渲染，显式忽略；不写在 fallback 上，
                     // 是因为它们带的是字符串数组，以后 fallback 改了取键就容易误当正文。
                     "extension_footer", "extension_header" -> emptyList()
+                    // pi-web 0.27.0：扩展状态/控件快照、输入框建议和下一条建议消息。手机端目前
+                    // 不渲染这些扩展界面，显式忽略；`extension_editor_suggestion` 带 `text`，
+                    // 落到 fallback 会被误当成助手正文增量。
+                    "extension_displays", "extension_editor_suggestion" -> emptyList()
+                    // pi-web 0.27.0：工具结果图片延迟加载时用 entryId 回读。手机端不使用
+                    // `deferImages=1`，图片随 tool_execution_end 正常下发，这条仅作事件占位忽略。
+                    "tool_result_entry" -> emptyList()
 
                     else -> {
                         // 兼容简化格式 (delta / thinking / tool)

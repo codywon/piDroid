@@ -615,6 +615,8 @@ class MainActivity : ComponentActivity() {
         // pi-web 0.25.0：本轮以错误结束（`agent_settled` / `prompt_done` 带 `failed: true`）。
         // 完成通知据此写成「任务失败」，而不是「任务已完成」。
         var currentRunFailed by remember { mutableStateOf(false) }
+        // pi-web 0.27.0：本轮成功结束时服务端附带的回复开头，用于完成通知摘要。
+        var currentRunReply by remember { mutableStateOf<String?>(null) }
         var completionSettleJob by remember { mutableStateOf<Job?>(null) }
         // 压缩上下文是**按会话**的状态（见 CompactionUiState）：以前这里是一个全局 Boolean，
         // 手动压缩的 POST 在飞时切到任何会话，界面都显示「正在压缩上下文...」。
@@ -1086,6 +1088,7 @@ class MainActivity : ComponentActivity() {
                 taskStartedAt = now
                 hasNotifiedCompletionForCurrentRun = false
                 currentRunFailed = false
+                currentRunReply = null
                 keepAliveManager.acquireWakeLock()
             } else {
                 keepAliveManager.renewWakeLockIfNeeded()
@@ -1148,7 +1151,8 @@ class MainActivity : ComponentActivity() {
                         sessionTitle = finishedTitle,
                         project = currentProject,
                         sessionId = sessionId,
-                        failed = currentRunFailed
+                        failed = currentRunFailed,
+                        reply = currentRunReply
                     )
                 }
                 // 立即更新常驻通知栏展示刚完成的任务与统计大盘
@@ -2288,6 +2292,8 @@ class MainActivity : ComponentActivity() {
                             isToolExecuting = false
                             // pi-web 0.25.0：本轮是否以错误结束（wrapper 的 `failed`），供完成通知文案使用
                             currentRunFailed = event.failed
+                            // pi-web 0.27.0：成功结束时附带回复开头（`reply`），供完成通知摘要使用
+                            currentRunReply = event.reply
                             // 1:1 对标 pi-web useAgentSession.ts 的 setAgentPhase(null)：
                             // 收到 agent_end 立即抹掉等待阶段，绝不留到 settle 期间甚至永久残留
                             agentPhaseLabel = null
@@ -2546,6 +2552,7 @@ class MainActivity : ComponentActivity() {
             consecutiveIdlePolls = 0
             hasNotifiedCompletionForCurrentRun = !session.isRunning
             currentRunFailed = false
+            currentRunReply = null
             isAgentBusy = session.isRunning
             // 工具在跑时不要盖成「正在等待模型」（pi-web #1348，runStatePhase 规则）：
             // 否则工具明明在执行，顶部却先闪一下等待模型。

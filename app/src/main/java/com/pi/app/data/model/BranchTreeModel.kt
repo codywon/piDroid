@@ -54,6 +54,7 @@ object BranchTreeTopology {
         val type: String,
         val timestamp: String,
         val compressedEntryIds: List<String>,
+        val compressedCount: Int,
         val role: String?,
         val previewText: String,
         val rawChildren: JsonArray?,
@@ -65,7 +66,7 @@ object BranchTreeTopology {
             parentId = parentId,
             type = type,
             timestamp = timestamp,
-            compressedCount = compressedEntryIds.size,
+            compressedCount = compressedCount,
             compressedEntryIds = compressedEntryIds,
             role = role,
             previewText = previewText,
@@ -85,6 +86,13 @@ object BranchTreeTopology {
         obj.get("compressedEntryIds")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach {
             it.takeIf { !it.isJsonNull }?.asString?.let { s -> compressedList.add(s) }
         }
+        // pi-web 0.27.0：`tree=summary` 只在 `compressedEntryIds` 里保留叶子与带标签的条目，
+        // 其余折叠数量改由 `compressedCount` 给出；旧版没有该字段时退回列表长度。
+        val compressedCount = obj.get("compressedCount")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+            ?.asInt
+            ?.takeIf { it >= 0 }
+            ?: compressedList.size
 
         var role: String? = null
         var previewText = ""
@@ -100,6 +108,7 @@ object BranchTreeTopology {
             type = type,
             timestamp = timestamp,
             compressedEntryIds = compressedList,
+            compressedCount = compressedCount,
             role = role,
             previewText = previewText,
             rawChildren = rawChildren
@@ -175,7 +184,7 @@ object BranchTreeTopology {
         for (idx in roots.indices.reversed()) {
             val root = roots[idx]
             val isActive = activePathIds.contains(root.id)
-            val isCurrentLeaf = root.id == activeLeafId || root.compressedEntryIds.lastOrNull() == activeLeafId
+            val isCurrentLeaf = root.id == activeLeafId || root.compressedEntryIds.contains(activeLeafId)
             stack.addLast(
                 BranchTreeRow(
                     node = root,
@@ -201,7 +210,7 @@ object BranchTreeTopology {
             for (idx in children.indices.reversed()) {
                 val child = children[idx]
                 val isActive = activePathIds.contains(child.id)
-                val isCurrentLeaf = child.id == activeLeafId || child.compressedEntryIds.lastOrNull() == activeLeafId
+                val isCurrentLeaf = child.id == activeLeafId || child.compressedEntryIds.contains(activeLeafId)
                 stack.addLast(
                     BranchTreeRow(
                         node = child,

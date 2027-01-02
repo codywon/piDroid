@@ -121,4 +121,46 @@ class BranchTreeTopologyTest {
         assertEquals("", tree[0].previewText)
         assertEquals(0, tree[0].children.size)
     }
+
+    /**
+     * pi-web 0.27.0：`tree=summary` 只在 `compressedEntryIds` 里保留叶子与带标签的条目，
+     * 折叠总数改由 `compressedCount` 给出；解析时必须优先采用它。
+     */
+    @Test
+    fun `parseTreeJson prefers server compressedCount over the kept entry ids`() {
+        val jsonStr = """
+            [
+              {
+                "entry": { "id": "root-1", "type": "message", "timestamp": "2026-12-31T08:00:00Z" },
+                "compressedEntryIds": ["leaf-42"],
+                "compressedCount": 42,
+                "children": []
+              }
+            ]
+        """.trimIndent()
+
+        val tree = BranchTreeTopology.parseTreeJson(JsonParser.parseString(jsonStr).asJsonArray)
+
+        assertEquals(1, tree.size)
+        assertEquals(42, tree[0].compressedCount)
+        assertEquals(listOf("leaf-42"), tree[0].compressedEntryIds)
+    }
+
+    /**
+     * 0.27.0 的 `compressedEntryIds` 过滤后叶子不一定排在最后，活跃路径/当前叶子要用包含判断。
+     */
+    @Test
+    fun `flattenTree still marks the active leaf when it is not the last kept compressed id`() {
+        val node = BranchTreeNode(
+            id = "root",
+            compressedEntryIds = listOf("leaf", "labeled-entry"),
+            compressedCount = 42
+        )
+
+        val rows = BranchTreeTopology.flattenTree(listOf(node), "leaf")
+
+        assertEquals(1, rows.size)
+        assertTrue(rows[0].isActivePath)
+        assertTrue(rows[0].isCurrentLeaf)
+    }
 }

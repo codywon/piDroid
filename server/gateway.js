@@ -1280,6 +1280,10 @@ const UPLOAD_TTFB_DEADLINE_MS = 600000;
 // 5s 截止线会把它们杀成 503，App 归类为「未确认」→ 2.5s 后判成「未能送达，已退回输入框」，
 // 而服务端可能已经开始跑了。所以命令路由给 30s；状态轮询（GET）仍守 5s 快速失败。
 const AGENT_COMMAND_TTFB_DEADLINE_MS = 30000;
+// 模型目录（GET /api/models）首次访问要加载模型运行时并聚合各 provider 的模型，
+// 冷启动实测可超过 5s（日志里多次出现 5s 截止线误杀）；手动刷新
+// （POST /api/models/refresh）还会去拉远端目录。两者都不应套用 5s 快速失败窗口。
+const MODEL_CATALOG_TTFB_DEADLINE_MS = 30000;
 function resolveUpstreamDeadlineMs(req) {
   const url = String((req && req.url) || '').toLowerCase();
   const method = String((req && req.method) || '').toUpperCase();
@@ -1304,6 +1308,12 @@ function resolveUpstreamDeadlineMs(req) {
   // 否则 MCP 服务器挂着时每次发消息都变成「未能送达」。
   if (method === 'POST' && /^\/api\/agent\/[^/]+$/.test(pathname)) {
     return AGENT_COMMAND_TTFB_DEADLINE_MS;
+  }
+  if (method === 'GET' && pathname === '/api/models') {
+    return MODEL_CATALOG_TTFB_DEADLINE_MS;
+  }
+  if (method === 'POST' && pathname === '/api/models/refresh') {
+    return MODEL_CATALOG_TTFB_DEADLINE_MS;
   }
   if (
     url.includes('/compact') ||
@@ -1931,6 +1941,7 @@ module.exports = {
   LONG_UPSTREAM_TTFB_DEADLINE_MS,
   UPLOAD_TTFB_DEADLINE_MS,
   AGENT_COMMAND_TTFB_DEADLINE_MS,
+  MODEL_CATALOG_TTFB_DEADLINE_MS,
   resolveUpstreamDeadlineMs,
   parseFileWriteMutation,
   armUpstreamDeadline,

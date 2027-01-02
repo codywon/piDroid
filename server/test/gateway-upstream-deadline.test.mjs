@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, AGENT_COMMAND_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, parseFileWriteMutation, armUpstreamDeadline } = require('../gateway.js');
+const { UPSTREAM_TTFB_DEADLINE_MS, UPSTREAM_SLOW_MS, LONG_UPSTREAM_TTFB_DEADLINE_MS, UPLOAD_TTFB_DEADLINE_MS, AGENT_COMMAND_TTFB_DEADLINE_MS, MODEL_CATALOG_TTFB_DEADLINE_MS, resolveUpstreamDeadlineMs, parseFileWriteMutation, armUpstreamDeadline } = require('../gateway.js');
 
 function fakeRes({ headersSent = false } = {}) {
   const res = {
@@ -135,6 +135,21 @@ test('agent command routes get a 30s window, ttfb=long the long window, polls st
   // 状态轮询与续租不得跟着放宽：卡死的上游要立刻暴露。
   assert.equal(resolveUpstreamDeadlineMs(statePoll), UPSTREAM_TTFB_DEADLINE_MS);
   assert.equal(resolveUpstreamDeadlineMs(lease), UPSTREAM_TTFB_DEADLINE_MS);
+});
+
+// pi-web 0.27.0 冷启动后首次 GET /api/models 可能超过 5s；模型刷新还要拉远端目录。
+test('model catalog routes get a 30s window while session polls stay at 5s', () => {
+  const models = { method: 'GET', url: '/api/models' };
+  const modelsWithQuery = { method: 'GET', url: '/api/models?ttfb=long' };
+  const refresh = { method: 'POST', url: '/api/models/refresh' };
+  const otherPost = { method: 'POST', url: '/api/models/enabled' };
+  const sessions = { method: 'GET', url: '/api/sessions' };
+
+  assert.equal(resolveUpstreamDeadlineMs(models), MODEL_CATALOG_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(modelsWithQuery), LONG_UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(refresh), MODEL_CATALOG_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(otherPost), UPSTREAM_TTFB_DEADLINE_MS);
+  assert.equal(resolveUpstreamDeadlineMs(sessions), UPSTREAM_TTFB_DEADLINE_MS);
 });
 
 test('the upload window covers a 100MB upload on a slow mobile uplink', () => {

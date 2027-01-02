@@ -3,6 +3,21 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
+## [2.0.70] - 2027-01-02
+### 🔌 对齐 pi-web 0.27.0（协议面）
+- **pi-web 升级到 `0.27.0`**：升级网关内置的 `@earendil-works/pi-coding-agent` 1.11.0 → 1.12.0，与 pi-web 0.27.0 内置核心版本一致；现有网关路由（`/api/home`、`/api/agent/*`、`/api/files/*`、`/api/skills/content`、`/api/models-config`、`/api/sessions/ui-state`）均已在上游 0.27.0 核对仍在，原有接口保持向后兼容。
+- **分支摘要树读取 `compressedCount`**：0.27.0 的 `tree=summary` 只在 `compressedEntryIds` 里保留当前叶子与带标签的条目，折叠总数改由 `compressedCount` 下发；App 现在优先采用该字段（缺失时仍按旧版列表长度计算），分支面板的折叠数量不再变少。活跃叶子判定改为包含判断，避免叶子不在保留列表末尾时丢失高亮。
+- **忽略新版 SSE 事件**：显式识别 `extension_displays`、`extension_editor_suggestion`、`tool_result_entry`。其中 `extension_editor_suggestion` 携带 `text`，此前会落入兼容 fallback 被误当成助手正文输出；手机端暂不渲染这些扩展界面。
+- **完成通知展示回复摘要**：`agent_settled` / `prompt_done` 成功结束时新增 `reply` 字段（回复开头），App 解析后用于独立完成通知的正文摘要；失败、被中断或旧网关无该字段时保持原通知文案。
+- **工具调用参数只从 tool call 解析**：0.27.0 的 `tool_execution_start` 不再重复携带 `args`；App 继续以 `toolcall_end` 的 `tool_call_ready` 作为参数主来源，同时保留旧字段读取以兼容旧网关。
+- **模型目录请求放宽截止线**：升级后首次 `GET /api/models` 冷启动实测超过 5s 被网关误杀成 503（日志中此前也多次出现）。网关把 `GET /api/models` 与 `POST /api/models/refresh` 的 TTFB 窗口放宽到 30s，会话状态轮询仍保持 5s 快速失败。
+### 🛠 网关与 pi-web
+- **pi-web 升级到 `0.27.0`**（沿 `upgrade-piweb.ps1` 的顺序：停栈 → 释放目录锁 → 安装 0.27.0 → 启栈，并验证 30141 端口与网关上游路由）。
+- **网关 SDK 1.12.0**：`server/package.json` 与 lockfile 同步，`dist/core/model-runtime.js` / `dist/config.js` 子路径加载与 `ModelRuntime.create` 调用保持兼容。
+- 网关单测 182/182 全绿（新增模型目录截止线用例）。
+### 🧪 单元测试
+- 扩展 `BranchTreeTopologyTest`：服务端 `compressedCount` 优先于保留的 entry ids、叶子不在列表末尾时仍标记当前叶子。
+- 扩展 `PiSsePayloadParsingTest`：`extension_editor_suggestion` 等三条新事件被忽略、`reply` 在 `agent_settled` / `prompt_done` 上解析且缺省为 null。
 ## [2.0.69] - 2026-12-27
 ### 📨 修复「未能送达，已退回输入框」
 - **根因不在 frp**：发送提示词的 `POST /api/agent/{id}` 被网关的 5s TTFB 截止线主动放弃（日志 `[Gateway] 上游 5s 未返回响应头，主动放弃 POST /api/agent/…`），回 503 后 App 归为「未确认」→ 2.5s 后对账判成未送达并退还草稿。但这次请求本来就会合法地超过 5s：pi-web 发 prompt 前要等 MCP 服务器连上（`PROMPT_WAIT_MS = 10s`，本机两个 MCP 都挂着时吃满）、冷会话/刚重启时要起一次 runtime，带图的提示词还要先把大 body 经 frp 上行完。
