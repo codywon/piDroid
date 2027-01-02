@@ -3,7 +3,8 @@
 All notable changes to the πDroid application will be documented in this file.
 
 > 版本标题里的日期一律为本地时间（UTC+8）。
-## [2.0.70] - 2027-01-02
+## [2.0.71] - 2027-01-02
+> 2.0.70 未产出安装包：新增单测的反引号函数名包含 `.`（Kotlin 反引号函数名不允许），CI 在 `compileDebugUnitTestKotlin` 阶段失败。本版本仅修正该测试名，功能内容与 2.0.70 一致。
 ### 🔌 对齐 pi-web 0.27.0（协议面）
 - **pi-web 升级到 `0.27.0`**：升级网关内置的 `@earendil-works/pi-coding-agent` 1.11.0 → 1.12.0，与 pi-web 0.27.0 内置核心版本一致；现有网关路由（`/api/home`、`/api/agent/*`、`/api/files/*`、`/api/skills/content`、`/api/models-config`、`/api/sessions/ui-state`）均已在上游 0.27.0 核对仍在，原有接口保持向后兼容。
 - **分支摘要树读取 `compressedCount`**：0.27.0 的 `tree=summary` 只在 `compressedEntryIds` 里保留当前叶子与带标签的条目，折叠总数改由 `compressedCount` 下发；App 现在优先采用该字段（缺失时仍按旧版列表长度计算），分支面板的折叠数量不再变少。活跃叶子判定改为包含判断，避免叶子不在保留列表末尾时丢失高亮。

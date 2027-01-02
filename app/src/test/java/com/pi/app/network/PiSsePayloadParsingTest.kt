@@ -325,7 +325,7 @@ class PiSsePayloadParsingTest {
      * `extension_displays` 与 `tool_result_entry` 也是新版新增的 SSE 事件，手机端显式忽略。
      */
     @Test
-    fun `pi-web 0.27 extension display and tool result entry events are ignored`() {
+    fun `pi-web zero-two-seven extension display and tool result entry events are ignored`() {
         val suggestion = PiSseClient.parsePiWebSsePayload(
             null,
             """{"type":"extension_editor_suggestion","text":"继续上次的改动"}"""
